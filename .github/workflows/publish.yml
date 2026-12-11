@@ -1,0 +1,30 @@
+name: Publish to npm
+
+# Publishes to npm via Trusted Publishing (OIDC) — no npm token needed.
+# Prerequisite: configure this workflow as a trusted publisher in the
+# npm package settings (Organization: Zer0xPoint, Repository:
+# dsh-session-title-regen, Workflow filename: publish.yml).
+#
+# Triggers:
+# - release: created   -> cut a GitHub Release (tag v*) to publish that version
+# - workflow_dispatch  -> manual run (e.g. to validate a fresh trusted-publisher config)
+
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # OIDC token for trusted publishing
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm publish --provenance --access public
