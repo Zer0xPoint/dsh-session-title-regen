@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session title regen",
+    "description": "Adds a Regenerate session title item to each session's right-click menu, regenerating the title from the session's messages and unpinning manually-set titles so automatic titling resumes.",
+    "detail": "docs/DETAIL.md"
+  }
+}
