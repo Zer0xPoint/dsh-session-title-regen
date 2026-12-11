@@ -1,9 +1,8 @@
 # Design: title model selection page + Apple on-device route
 
-Status: draft v0.2 (2026-12-11). v0.1 superseded: budget-awareness moves from a
-provider swap to an `llm/stream` waterfall interceptor (no provider mutual exclusion).
-User decisions: context overflow solved by **budget-aware reframing**; fm serve managed by
-**detection + guidance** (v1), auto-hosting deferred.
+Status: draft v0.3 (2026-12-12). v0.2 superseded: carrier and client→host channel
+settled from shipped-bundle evidence. User decisions: context overflow solved by
+**budget-aware reframing** via `llm/stream`; fm serve managed by **detection + guidance**.
 
 ## Verified mechanisms (evidence-backed)
 
@@ -12,96 +11,131 @@ User decisions: context overflow solved by **budget-aware reframing**; fm serve 
    config (`provider`/`model` pair override) or the session's logged request header.
    [Source: Inspect host Service catalog, `sessionTitle`.]
 2. **Single provider registration**: a second `register()` on the service throws.
-   [Source: dsh-session-title-llm README.] → v0.1's provider-swap design required disabling the
-   stock entry; v0.2's interceptor design avoids this entirely (see 11).
+   [Source: dsh-session-title-llm README.] → budget-awareness avoids provider swap (see 11).
 3. Stock all-prompts config fields: `targetWords`, `targetCjkCharacters`, `maxInputBytes`,
    `maxOutputTokens`, `timeoutMs`, `provider`/`model`. **No trim/keep-last field**
-   [Source: dsh-session-title-all-prompts-llm README] → budget-awareness cannot be done through
-   stock configuration.
+   [Source: dsh-session-title-all-prompts-llm README] → budget-awareness needs our own logic.
 4. Executor contract: prepared input over `maxInputBytes` is **rejected, not truncated**;
    operational errors reject and the prior title is kept; only `refresh()` retries.
    [Source: dsh-session-title-llm README.]
-5. Persistence: `ctx.configEditor.edit(entry, change(current, inherited))` writes a profile
-   patch override and applies it through the Loader. `entries()` filters loader rows whose
-   parent fiber entry id is `include`. **Resolved**: the live Config directory shows base-inserted
-   entries as `include:<id>` (parent = root include), e.g. `include:session-title-llm`,
-   `include:config-editor` → title entries pass the filter and are editable.
-   [Source: dsh-config-editor src/index.ts L36-40; Inspect host Config.listConfigs directory.]
-6. Page seats (client slots): `settings.section` = "one settings page per list entry"
-   (registration `{id, order, label}`); `settings.models.footer` = extension area after
-   provider rows (on-device guidance card); `shell.overlay` = floating layer (dialog shortcut).
-   [Source: Inspect client Slots tree.]
-7. Provider/model enumeration for the page: `ctx.llm` exposes `@Remote listProviders()` and
-   `@Remote listConfigurableProviders()`. [Source: Inspect host Service catalog, `llm`.]
-8. Token estimation: `ctx.tokenMeter.estimateMessage / measure / contextPressure`.
-   [Source: Inspect host Service catalog.]
-9. Apple on-device facts measured on this Mac (macOS 27.3, M1 Max, 32 GB):
-   - `fm serve` (official, /usr/bin/fm) exposes OpenAI-compatible endpoints:
-     `/health`, `/v1/models`, `/v1/chat/completions` (streaming + non-streaming).
-     Models: `system` (on-device), `pcc` (Private Cloud Compute; unavailable outside Terminal
-     context), custom via `--model-provider`.
-   - Context window: **4096 tokens** (M1/M2, or any Mac on macOS 26); macOS 27 + M3-or-newer
-     + 12 GB+ = 8192. [Source: Apple TN3193; apfel README rule.]
-   - CJK token ratio measured with `fm count-tokens`: **0.656 tokens/char**
-     (4800 chars = 3151; 12800 chars = 8401).
-   - **Overflow = hard error**: 8401 tokens → HTTP 500
-     `{"error":{"code":"500","message":"The session's transcript exceeded the model's context size.","type":"server_error"}}`.
-     No silent truncation. In-window input completes normally (3151 tokens → 200 in ~3 s).
-10. Stock bundle defaults (dsh-base cordis.patch.yml): `session-title`
-    `{fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80}`; title LLM
-    `{targetWords: 5, targetCjkCharacters: 10, maxInputBytes: 4096, maxOutputTokens: 4096,
-    timeoutMs: 60000}` with the stock comment that `maxOutputTokens` is "a ceiling against
-    runaway output, not a length target" (reasoning models count reasoning as output).
-11. **`llm/stream` is a hookable waterfall**: declared in dsh-llm src/index.ts L74-76
-    (`@mode waterfall 'llm/stream'(this: LlmRuntime, options: GenerateOptions, next: () =>
-    AsyncIterable<StreamChunk>)`) and dispatched at L1193-1195 via
-    `ctx.waterfall(this, 'llm/stream', options, () => adapterStream(...))`. A listener can
-    rewrite `options` (the request envelope) before calling `next()`.
-    [Source: dsh-llm src/index.ts; lib/index.js L2508.] → budget-aware reframing of title
-    requests without touching provider registration. (The host Event inspect catalog does not
-    list this event; the source declaration and dispatch site are authoritative.)
+5. **configEditor is host-only** (`entries()`, `configuration()`, `edit()` — no `@Remote`).
+   `edit(entry, change(current, inherited))` writes a profile patch override via the Loader.
+   `entries()` filters loader rows whose parent fiber entry id is `include`; the live Config
+   directory shows base-inserted entries as `include:<id>` → title entries are editable.
+   [Source: Inspect host Service catalog `configEditor`; dsh-config-editor src; Config.listConfigs.]
+6. **`llm/stream` is a hookable waterfall**: `@mode waterfall 'llm/stream'(this: LlmRuntime,
+   options: GenerateOptions, next: () => AsyncIterable<StreamChunk>)`, dispatched via
+   `ctx.waterfall(this, 'llm/stream', options, …)`. A listener rewrites `options` then `next()`.
+   [Source: dsh-llm src/index.ts L74-76, L1193-1195; lib/index.js L2508.]
+7. **GenerateOptions**: `{provider, model, reasoningEffort?, messages: RequestMessage[],
+   system?, tools?, …}`. `LlmRequestPurposeMap` is empty → no purpose tag; detection uses
+   `options.system` + message shape. `llm.resolveModelInfo(provider, model)` discloses
+   `contextWindow?`. [Source: dsh-llm src/types.ts.]
+8. **Client slots** (proven registrations from shipped bundles):
+   - `plugins.bundle.config` (keyed by package name): `ctx.slots.inject(name, () =>
+     ctx.slots.register({name, key, locale, inject: () => actions}, Component))` — renders the
+     bundle's config panel on its page. Used by dsh-cua, cot-translation, voice-input.
+   - `plugins.bundle.activation` (keyed): setup/activation prompt (cua PermissionSetup, voice
+     VoiceSetupPrompt) — seat for on-device fm setup guidance.
+   - `settings.section` (list, meta `{id, order, label}`): "one settings page per list entry" —
+     **no shipped plugin example**; reserved for v2 pending runtime verification.
+   - `sidebar.workspaces.session.menu.item`: already used by this plugin.
+   [Source: Inspect client Slots; dsh-cua / voice-input lib/client.js.]
+9. **Client→host channel**: `ctx.remote.commands.execute(sessionId, line, attachments)` is proven
+   in this plugin. `CommandInvocation.rawInput` = "exact text following the registered command
+   name" → args travel as JSON in the command line. `@Remote` host services (cua `cuaAccess`,
+   voice `speech`) are typert-generator artifacts — too heavy for this single-file plugin.
+   [Source: dsh-commands src/index.ts CommandInvocation; dsh-cua lib/typert.host.js.]
+10. Apple on-device facts measured on this Mac (macOS 27.3, M1 Max, 32 GB):
+    - `fm serve` (/usr/bin/fm): OpenAI-compatible `/health`, `/v1/models`,
+      `/v1/chat/completions`. Models: `system` (on-device), `pcc` (needs Terminal context),
+      custom via `--model-provider`.
+    - Window: **4096 tokens** (M1/M2 or macOS 26); macOS 27 + M3+ + 12 GB+ = 8192.
+      [Source: Apple TN3193; apfel README.]
+    - CJK ratio measured: **0.656 tokens/char** (4800 chars = 3151; 12800 = 8401).
+    - **Overflow = hard error**: 8401 tokens → HTTP 500 `The session's transcript exceeded the
+      model's context size.` No truncation. In-window completes (~3 s for 3151 tokens).
+11. Stock defaults (dsh-base cordis.patch.yml): `session-title
+    {fallbackMaxWords:5, fallbackMaxBytes:40, maxTitleBytes:80}`; title LLM
+    `{maxInputBytes:4096, maxOutputTokens:4096, timeoutMs:60000}`.
+12. **`dsh-experimental-session-titles-bundle`**: official "Conversation-following titles"
+    bundle (ships off, enable in Plugins, replaces first-prompt provider) — precedent for
+    provider management, but we do not swap providers (interceptor instead).
 
-## Open items (resolve during implementation)
+## Settled decisions
 
-- **A. (dissolved in v0.2)** Provider mutual exclusion no longer applies: the interceptor works
-  with any registered provider, stock or custom.
-- **B. (resolved)** configEditor editability of `include:<id>` title entries confirmed by the
-  live Config directory (parent fiber = root include).
-- **C. Route window source for the budget.** Interceptor computes it per request: stock routes
-  read `contextWindow` from the provider entry config (e.g. llm-pi-ai `models[].contextWindow`);
-  on-device routes use the chip/OS rule (4096/8192) or a page-provided override stored in our
-  config. Optional calibration via `fm count-tokens` at page save time.
-- **D. Title-request detection heuristic.** The interceptor must recognise title requests:
-  match the system instruction (stock: "Create a concise title for an AI coding-assistant
-  session…") plus the JSON-array user-message shape; keep the heuristic narrow and log misses.
-- **E. Mode gate.** Interceptor active only when our config enables budget mode; config change
-  reloads via HMR (dsh-hmr) — verify reload ordering for waterfall listeners.
+- **Carrier (primary)**: `plugins.bundle.config` keyed by `dsh-session-title-regen`,
+  `inject: () => actions`, Component renders the model-selection panel. `settings.section`
+  dedicated nav page deferred to v2 (unproven for plugin content).
+- **On-device setup guidance**: `plugins.bundle.activation` slot (or panel section) shows
+  install / `fm serve` steps when `fm` is absent.
+- **Client→host channel**: host commands; args as JSON in `invocation.rawInput`; results as
+  JSON in `CommandExecution.text`. No `@Remote` service (typert generator too heavy).
+- **Budget-awareness**: `llm/stream` interceptor (no provider swap; mutual exclusion dissolved).
+- **fm management**: detect + guide (v1); auto-hosting deferred.
 
-## Architecture sketch (v0.2)
+## Work packages
 
-- **Client page**: `settings.section` entry `session-title-regen` ("Session titles"):
-  current route display (follow-session / pinned), route picker from
-  `llm.listProviders()/listConfigurableProviders()`, an Apple on-device row (detection via
-  `subprocess.resolveExecutable('fm')` + port probe; guidance card with install/serve commands
-  when absent, registered through `settings.models.footer`), budget-mode toggle + window
-  override, save button → host `@Remote setSelection`.
-- **Host service** (plugin, `@Remote`): `listRoutes()`, `getSelection()`, `setSelection()`,
-  `onDeviceStatus()`. `setSelection()` pins `provider`/`model` via `configEditor.edit()` on the
-  active title entry and writes budget settings into our own config.
-- **Budget interceptor** (plugin host half, `ctx.on('llm/stream')`): for recognised title
-  requests, compute the route window (open item C), estimate the framed input with
-  `tokenMeter.estimateMessage` plus a calibration margin, and — when over — rebuild the
-  messages JSON keeping the first message plus the most recent messages within budget;
-  rewrite `options.messages`, then `next()`. Large-window routes pass through untouched.
-  On any failure the interceptor steps aside (no rewrite) so stock behavior is preserved.
-- **Failure UX unchanged**: silent feedback, title retained, pinned (`source: user`) titles stay pinned.
+### WP0 Carrier & channel verification — DONE
+Resolved from shipped-bundle evidence (items 8, 9 above): `plugins.bundle.config` +
+`inject: () => actions` + command-`rawInput` JSON channel. `configEditor` host-only → pin is a
+host command. `settings.section` has no shipped plugin example → v2.
 
-## Test plan
+### WP1 Host core (index.js)
+- **Config schema**: `budgetMode` (bool, default true), `onDevice {enabled, baseURL, port,
+  contextWindow}`, `windowOverride` (number?).
+- **`llm/stream` interceptor** (`ctx.on('llm/stream', (rt, options, next) => …)`):
+  detect title request (`options.system` title marker + single-user-JSON message shape);
+  resolve window (`llm.resolveModelInfo().contextWindow`, on-device chip/OS rule, or
+  `windowOverride`); large window → pass through untouched; over window → trim messages JSON
+  (keep first + most recent within budget via `tokenMeter.estimateMessage` + margin), rewrite
+  `options.messages`, `next()`; any error → step aside (no rewrite).
+- **Host commands** (JSON in `rawInput`, JSON result in `text`):
+  - `/session-title-models` → route options (providers/models + on-device row + current pin).
+  - `/session-title-model-set <json>` → `configEditor.edit()` pin `provider`/`model` on the
+    active title entry; write budget/on-device config.
+  - `/session-title-ondevice` → `subprocess.resolveExecutable('fm')` + `/health` probe + window.
+- Existing `/session-title-regen` command unchanged.
 
-1. Strata unreachable + on-device pin: regen succeeds via fm for a small session.
-2. Long session over window: budget mode trims and succeeds; budget off yields the 500 →
-   prior title kept + warning log.
-3. Pass-through: stock route with large window (e.g. contextWindow 262144) is never rewritten.
-4. Detection robustness: non-title requests (agent loop, tools) are never rewritten.
-5. configEditor pin round-trip on the title entry; HMR reload on budget-mode toggle.
-6. Page enumeration with account + local providers present; on-device absent guidance path.
+### WP2 Client page (client.js)
+- `plugins.bundle.config` registration (`key: 'dsh-session-title-regen'`, `inject: () => actions`,
+  Component): current route, route picker, on-device row + guidance, budget toggle, window
+  override, save → `actions.setSelection()` via command.
+- `plugins.bundle.activation` (optional): on-device setup guidance when fm absent.
+- Sidebar menu: add "Title model…" row → opens the bundle page / overlay.
+- locale zh/en.
+
+### WP3 Docs & version
+- README, docs/DETAIL(.zh).md, this design doc → implemented; document config fields + commands.
+- version 0.0.2; commit docs with code. npm/marketplace separate (next day).
+
+## Public surface changes
+- New config fields: `budgetMode`, `onDevice{enabled,baseURL,port,contextWindow}`, `windowOverride`.
+- New host commands: `/session-title-models`, `/session-title-model-set`, `/session-title-ondevice`.
+- Client slot registrations: `plugins.bundle.config`, `plugins.bundle.activation`, sidebar menu row.
+- No patch-row structural change; pin writes the active title entry's config (profile patch override).
+
+## Edge cases & failure modes
+- fm absent → guidance card; port busy → probe-failure message.
+- Window unknown → pass through + warn log (no risky trim).
+- Detection miss (non-title request) → pass through; agent-loop/tool requests never rewritten.
+- configEditor refuses a base entry (resolved, but keep fallback: emit a manual config snippet).
+- Interceptor never breaks streaming: non-title and rewrite failures forward unchanged.
+- Concurrent edits serialized by configEditor; pinned (`source: user`) titles stay pinned.
+- Budget off + over window → 500 → prior title kept + warn (observable fallback).
+
+## Test & acceptance matrix (after Desktop restart)
+1. Strata unreachable + on-device pin: small session titles via fm.
+2. Over-window session: budget on → trimmed success; budget off → 500 → prior title kept + warn.
+3. Large-window route (contextWindow 262144) → pass through, no rewrite.
+4. Agent-loop / tool requests → never rewritten (request log unchanged).
+5. Page enumeration + save round-trip (pin written to the active title entry).
+6. fm absent → guidance path.
+- Log assertions: `session/title-llm-request` shows trimmed input; on-device hits `127.0.0.1` fm.
+
+## Assumptions & open risks
+- Title-request detection heuristic is version-fragile; a miss degrades safely to pass-through.
+- Window rule (4096/8192) from TN3193/apfel; page override backs off measured deviation.
+- `fm serve` lifecycle is user-managed (v1); auto-hosting deferred.
+- Windows/Linux have no `fm` → on-device path is macOS-only; plugin stays portable.
+- `settings.section` dedicated page (v2) needs runtime verification of plugin-rendered content.
