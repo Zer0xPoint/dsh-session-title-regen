@@ -8,9 +8,8 @@
  *   model, 4096 tokens) hard-fail with HTTP 500 ("transcript exceeded the model's
  *   context size") when the framed conversation is too large; the interceptor
  *   trims the conversation JSON to the window instead of letting the request fail.
- * - `/session-title-models`, `/session-title-model-set`, `/session-title-ondevice`
- *   — the data API for the client model-selection panel. Command arguments travel
- *   as JSON in `invocation.rawInput`; results return as JSON in `CommandExecution.text`.
+ * - `/session-title-ondevice` — detect the Apple on-device model service
+ *   (`fm serve`) and report its health and context window.
  *
  * Services are resolved lazily with `ctx.get` because the title/provider/config
  * bundles are optional mounts; the interceptor degrades to pass-through when any
@@ -34,8 +33,6 @@ export function apply(ctx) {
   registerRegen(ctx)
   registerInterceptor(ctx)
   registerOnDevice(ctx)
-  registerModels(ctx)
-  registerModelSet(ctx)
 }
 
 /* ------------------------------------------------------------------ regen */
@@ -228,19 +225,29 @@ function rebuildMessage(message, text) {
 function registerOnDevice(ctx) {
   ctx.commands.register({
     name: 'session-title-ondevice',
-    description: '检测 Apple 本地模型服务（fm serve）状态',
+    description: '检测 Apple 本地模型服务（fm serve）状态；可附端口号，默认 1976',
     async handler(invocation) {
-      const status = await onDeviceStatus(ctx, invocation.signal)
+      const port = parsePort(invocation.rawInput) ?? ONDEVICE_DEFAULT_PORT
+      const status = await onDeviceStatus(ctx, invocation.signal, port)
       return { kind: 'success', text: JSON.stringify(status) }
     },
   })
 }
 
-async function onDeviceStatus(ctx, signal) {
+/** Parse an optional port number from the command's raw input. */
+function parsePort(rawInput) {
+  if (typeof rawInput !== 'string') return undefined
+  const trimmed = rawInput.trim()
+  if (!/^\d+$/.test(trimmed)) return undefined
+  const port = Number(trimmed)
+  return port >= 1 && port <= 65535 ? port : undefined
+}
+
+async function onDeviceStatus(ctx, signal, port = ONDEVICE_DEFAULT_PORT) {
   const status = {
     fmFound: false,
     healthy: false,
-    port: ONDEVICE_DEFAULT_PORT,
+    port,
     window: ONDEVICE_DEFAULT_WINDOW,
     serveCommand: 'fm serve',
   }
@@ -263,147 +270,4 @@ async function onDeviceStatus(ctx, signal) {
     }
   }
   return status
-}
-
-/* ------------------------------------------------------------------ models */
-
-function registerModels(ctx) {
-  ctx.commands.register({
-    name: 'session-title-models',
-    description: '列出标题生成可用路由与当前选择',
-    async handler(invocation) {
-      const routes = []
-      const llm = ctx.get('llm')
-      try {
-        const providers = llm && typeof llm.listConfigurableProviders === 'function'
-          ? await llm.listConfigurableProviders()
-          : llm && typeof llm.listProviders === 'function'
-            ? await llm.listProviders()
-            : []
-        for (const provider of providers ?? []) {
-          const route = mapProvider(provider)
-          if (route) routes.push(route)
-        }
-      } catch {
-        // enumeration unavailable: report an empty route list
-      }
-      const onDevice = await onDeviceStatus(ctx, invocation.signal)
-      return {
-        kind: 'success',
-        text: JSON.stringify({ routes, current: currentTitlePin(ctx), onDevice }),
-      }
-    },
-  })
-}
-
-/** Best-effort mapping of a provider info object to { provider, models }. */
-function mapProvider(provider) {
-  if (!provider || typeof provider !== 'object') return undefined
-  const id = provider.id ?? provider.provider ?? provider.name
-  if (!id) return undefined
-  const models = Array.isArray(provider.models)
-    ? provider.models.map((m) => ({
-        id: m?.id ?? m,
-        name: m?.name ?? (typeof m === 'string' ? m : undefined),
-        contextWindow: m?.contextWindow ?? m?.context?.contextWindow,
-      }))
-    : []
-  return { provider: id, name: provider.name ?? id, models }
-}
-
-/** Read the pinned provider/model from the active title configuration entry. */
-function currentTitlePin(ctx) {
-  const editor = ctx.get('configEditor')
-  if (!editor || typeof editor.configuration !== 'function') return null
-  try {
-    for (const { entry, inherited, override } of editor.configuration()) {
-      const merged = { ...inherited, ...override }
-      if (!isTitleProviderConfig(merged, entry)) continue
-      if (typeof merged.provider === 'string' && typeof merged.model === 'string') {
-        return { provider: merged.provider, model: merged.model }
-      }
-    }
-  } catch {
-    // ignore: report no pin
-  }
-  return null
-}
-
-/**
- * A title LLM provider config carries the target-length fields (or a provider
- * entry name). Matching on config content — not just the entry id — keeps this
- * robust to however the active title bundle is mounted, and excludes the
- * `session-title` service entry (which has no target fields).
- */
-function isTitleProviderConfig(config, entry) {
-  if (config && (typeof config.targetWords === 'number' || typeof config.targetCjkCharacters === 'number')) {
-    return true
-  }
-  const name = String(entry?.name ?? entry?.id ?? '')
-  return /session-title-(all-prompts|first-prompt)/.test(name)
-}
-
-/* --------------------------------------------------------------- model-set */
-
-function registerModelSet(ctx) {
-  ctx.commands.register({
-    name: 'session-title-model-set',
-    description: '固定标题生成路由（含 Apple 本地模型注册）',
-    async handler(invocation) {
-      let arg
-      try {
-        arg = JSON.parse(invocation.rawInput.trim())
-      } catch {
-        return { kind: 'error', text: 'Invalid JSON argument.' }
-      }
-      const editor = ctx.get('configEditor')
-      if (!editor || typeof editor.edit !== 'function') {
-        return { kind: 'error', text: 'Config editor unavailable.' }
-      }
-      try {
-        if (arg.onDevice) await registerOnDeviceProvider(ctx, editor, arg)
-        if (typeof arg.provider === 'string' && typeof arg.model === 'string') {
-          await pinTitleRoute(ctx, editor, arg.provider, arg.model)
-        }
-        return { kind: 'success', text: JSON.stringify({ ok: true }) }
-      } catch (err) {
-        return { kind: 'error', text: String(err?.message ?? err) }
-      }
-    },
-  })
-}
-
-async function pinTitleRoute(ctx, editor, provider, model) {
-  const configs = editor.configuration() ?? []
-  const targets = configs.filter(({ entry, inherited, override }) =>
-    isTitleProviderConfig({ ...inherited, ...override }, entry))
-  if (targets.length === 0) throw new Error('Title configuration entry not found.')
-  for (const { entry } of targets) {
-    await editor.edit(entry, (current) => ({ ...current, provider, model }))
-  }
-}
-
-async function registerOnDeviceProvider(ctx, editor, arg) {
-  const port = typeof arg.port === 'number' ? arg.port : ONDEVICE_DEFAULT_PORT
-  const baseURL = typeof arg.baseURL === 'string'
-    ? arg.baseURL
-    : `http://127.0.0.1:${port}/v1`
-  const contextWindow = typeof arg.contextWindow === 'number' ? arg.contextWindow : ONDEVICE_DEFAULT_WINDOW
-  const configs = editor.configuration() ?? []
-  // The configurable-LLM-provider entry is the one whose config carries a
-  // `providers` map (matching on content, not entry id).
-  const target = configs.find(({ inherited, override }) => {
-    const merged = { ...inherited, ...override }
-    return merged.providers && typeof merged.providers === 'object'
-  })
-  if (!target) throw new Error('LLM provider configuration entry not found.')
-  await editor.edit(target.entry, (current) => {
-    const providers = { ...(current.providers ?? {}) }
-    providers.appleOnDevice = {
-      api: 'openai-completions',
-      baseURL,
-      models: [{ id: 'system', contextWindow, input: ['text'] }],
-    }
-    return { ...current, providers }
-  })
 }

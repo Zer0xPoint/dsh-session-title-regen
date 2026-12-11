@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-title-regen",
-  "version": "0.0.1",
-  "description": "DSH plugin: regenerate session titles from the sidebar context menu — unpins manually-set titles and resumes automatic titling.",
+  "version": "0.0.2",
+  "description": "DSH plugin: regenerate session titles from the sidebar context menu, with budget-aware reframing so titles fit small context windows (e.g. the Apple on-device model), plus on-device detection.",
   "type": "module",
   "license": "MIT",
   "repository": {

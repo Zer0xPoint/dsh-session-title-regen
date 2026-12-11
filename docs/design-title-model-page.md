@@ -1,7 +1,14 @@
 # Design: title model selection page + Apple on-device route
 
-Status: draft v0.3 (2026-12-12). v0.2 superseded: carrier and client→host channel
-settled from shipped-bundle evidence. User decisions: context overflow solved by
+Status: v0.4 (2026-12-12). **v0.2 ships the `llm/stream` budget-aware interceptor and
+`/session-title-ondevice`; the model-selection page (WP2) is DEFERRED.** Implementation
+found the global `plugins.bundle.config` panel has no session context, while the command
+channel (`ctx.remote.commands.execute`) requires a valid `sessionId` — the host resolves
+`agent.session` to record command lifecycle, so a global panel cannot use it. The
+session-independent channels are `ctx.remote.settings` (namespace-based; whether the title
+config is an exposed/writable namespace is unconfirmed) or `@Remote` services (typert
+generator, heavy — breaks the single-file constraint). The user chose to defer the page and
+document manual route configuration. Earlier decisions stand: overflow solved by
 **budget-aware reframing** via `llm/stream`; fm serve managed by **detection + guidance**.
 
 ## Verified mechanisms (evidence-backed)
@@ -64,9 +71,10 @@ settled from shipped-bundle evidence. User decisions: context overflow solved by
 
 ## Settled decisions
 
-- **Carrier (primary)**: `plugins.bundle.config` keyed by `dsh-session-title-regen`,
-  `inject: () => actions`, Component renders the model-selection panel. `settings.section`
-  dedicated nav page deferred to v2 (unproven for plugin content).
+- **Carrier (primary)** — DEFERRED to a future version (v0.4): the `plugins.bundle.config`
+  panel is the intended carrier but is blocked by the session-context/channel conflict above.
+  v0.2 ships the interceptor + on-device detection without it; route selection is manual
+  config for now. `settings.section` dedicated nav page also deferred (unproven for content).
 - **On-device setup guidance**: `plugins.bundle.activation` slot (or panel section) shows
   install / `fm serve` steps when `fm` is absent.
 - **Client→host channel**: host commands; args as JSON in `invocation.rawInput`; results as
@@ -81,7 +89,16 @@ Resolved from shipped-bundle evidence (items 8, 9 above): `plugins.bundle.config
 `inject: () => actions` + command-`rawInput` JSON channel. `configEditor` host-only → pin is a
 host command. `settings.section` has no shipped plugin example → v2.
 
-### WP1 Host core (index.js)
+### WP1 Host core (index.js) — DONE in v0.2 (interceptor + on-device detection)
+Shipped: the `llm/stream` interceptor (detect via the framed-conversation prefix → resolve the
+window from provider config `models[].contextWindow` → trim the conversation JSON keeping first
++ most recent within budget → rewrite `options.messages` in place → `next()`; step aside on any
+error or unknown window) and `/session-title-ondevice` (optional port arg, `fm` detection +
+`/health` probe). `/session-title-models` and `/session-title-model-set` were **removed** — they
+were the deferred page's data API and would be dead code without it; route pinning is manual
+config (documented) until the page ships. No formal config schema: budget-awareness is always-on
+and the window comes from provider config. Original plan below, kept for reference.
+
 - **Config schema**: `budgetMode` (bool, default true), `onDevice {enabled, baseURL, port,
   contextWindow}`, `windowOverride` (number?).
 - **`llm/stream` interceptor** (`ctx.on('llm/stream', (rt, options, next) => …)`):
@@ -97,7 +114,14 @@ host command. `settings.section` has no shipped plugin example → v2.
   - `/session-title-ondevice` → `subprocess.resolveExecutable('fm')` + `/health` probe + window.
 - Existing `/session-title-regen` command unchanged.
 
-### WP2 Client page (client.js)
+### WP2 Client page (client.js) — DEFERRED (v0.4)
+Blocked by the session-context/channel conflict (see Status): the global config panel has no
+`sessionId`, so the command channel cannot reach it, and the session-independent alternatives
+(`ctx.remote.settings` namespace, `@Remote`) are unconfirmed or heavy. Deferred to a future
+version; revisit the carrier/channel then — candidates: a session-scoped trigger using the
+proven command channel, or a settings-namespace/@Remote channel after runtime verification.
+Original plan below, kept for reference.
+
 - `plugins.bundle.config` registration (`key: 'dsh-session-title-regen'`, `inject: () => actions`,
   Component): current route, route picker, on-device row + guidance, budget toggle, window
   override, save → `actions.setSelection()` via command.
@@ -105,15 +129,19 @@ host command. `settings.section` has no shipped plugin example → v2.
 - Sidebar menu: add "Title model…" row → opens the bundle page / overlay.
 - locale zh/en.
 
-### WP3 Docs & version
+### WP3 Docs & version — DONE in v0.2
+README + this design doc updated to the shipped scope (interceptor + on-device detection;
+manual route config; page deferred). version 0.0.2. npm/marketplace separate.
+
 - README, docs/DETAIL(.zh).md, this design doc → implemented; document config fields + commands.
 - version 0.0.2; commit docs with code. npm/marketplace separate (next day).
 
-## Public surface changes
-- New config fields: `budgetMode`, `onDevice{enabled,baseURL,port,contextWindow}`, `windowOverride`.
-- New host commands: `/session-title-models`, `/session-title-model-set`, `/session-title-ondevice`.
-- Client slot registrations: `plugins.bundle.config`, `plugins.bundle.activation`, sidebar menu row.
-- No patch-row structural change; pin writes the active title entry's config (profile patch override).
+## Public surface changes (v0.2)
+- No new config fields (budget-awareness is always-on; the window is read from provider config).
+- New host command: `/session-title-ondevice` (optional port arg). Existing `/session-title-regen` unchanged.
+- No client slot changes in v0.2 (the `plugins.bundle.config` / `plugins.bundle.activation` /
+  sidebar "Title model…" registrations are deferred with WP2).
+- New behavior: an always-on `llm/stream` interceptor trims over-window title requests in place.
 
 ## Edge cases & failure modes
 - fm absent → guidance card; port busy → probe-failure message.

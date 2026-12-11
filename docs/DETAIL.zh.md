@@ -14,3 +14,13 @@
 - LLM 类标题提供者有输入上限（`maxInputBytes`，bundle 默认 4096 字节）：会话 prompt 总量超限时重生成会失败，错误只写入控制台日志、标题保持不变。可在 profile 的 `cordis.patch.yml` 用 `- id: optional-session-title-all-prompts` 覆盖调大；注意 id 覆盖的 config 是整行替换（不深合并），必须重述全部字段。
 - 不支持 subagent 拥有的会话。
 - 没有任何消息的会话保持不变。
+
+## 预算感知标题（上下文窗口溢出）
+
+小**上下文窗口**的标题路由（如 Apple 本地模型，4096 token）会对过长的框架对话硬报错——`HTTP 500：transcript exceeded the model's context size`——标题保持不变。这与上文的 `maxInputBytes` 字节上限不同：`maxInputBytes` 在请求发出前拒绝，而上下文窗口由模型端点强制。
+
+本插件运行一个常开的 `llm/stream` 拦截器。当标题请求的框架对话超出路由窗口时，把它裁剪到窗口内——保留首条消息加最近的若干条，总额控制在窗口减去系统指令与输出的 token 预留之内。窗口取自你的 provider 配置（`models[].contextWindow`）；大窗口或窗口未知的路由原样放行。拦截器从不改写非标题请求，遇到意外形状或错误即让行，因此不会破坏标题生成或 agent 循环。
+
+## Apple 本地模型
+
+`/session-title-ondevice` 检测 Apple 的 `fm` 工具并探测本地 `fm serve` 端点（`/health`），报告 `fmFound`、`healthy`、`port`（可附参数，默认 1976）与近似 `window`。要用本地模型作标题路由，需在 profile 注册 provider 并钉住标题路由——见 README「Using the Apple on-device model for titles」。交互式模型选择页留待后续版本。
