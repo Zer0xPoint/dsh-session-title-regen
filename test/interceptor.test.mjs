@@ -42,15 +42,16 @@ function reset() {
  * Build a mocked ctx whose `llm/stream` listener is captured, backed by the given
  * provider routes. Returns the listener plus the spawn log.
  */
-function harness(routes, { fmExecutable = '/usr/bin/fm' } = {}) {
+function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle } = {}) {
   const spawnCalls = []
   const captured = []
+  const commands = []
   const ctx = {
     on(event, fn) {
       captured.push({ event, fn })
       return () => {}
     },
-    commands: { register() {} },
+    commands: { register(cmd) { commands.push(cmd) } },
     get(name) {
       if (name === 'configEditor') {
         return {
@@ -72,12 +73,13 @@ function harness(routes, { fmExecutable = '/usr/bin/fm' } = {}) {
           },
         }
       }
+      if (name === 'sessionTitle') return sessionTitle
       return undefined
     },
   }
   apply(ctx)
   const listener = captured.find((l) => l.event === 'llm/stream').fn
-  return { listener, spawnCalls }
+  return { listener, spawnCalls, commands }
 }
 
 function titleOptions(provider, model, conversation) {
@@ -179,6 +181,71 @@ console.log('Test 5 — non-title request passes through untouched')
   check('normal request not trimmed', options.messages.length === 1 && options.messages[0].content === 'just a normal chat message', JSON.stringify(options.messages))
   check('normal request no spawn', spawnCalls.length === 0, `got ${spawnCalls.length}`)
   check('normal request streamed', chunks.length === 1, JSON.stringify(chunks))
+}
+
+/** Build an Update-frame title request (provider re-uses the anchored currentTitle). */
+function updateOptions(conversation, currentTitle) {
+  const frame =
+    'Update the session title from this JSON object:\n' +
+    JSON.stringify({ currentTitle, messages: conversation })
+  return { provider: 'appleOnDevice', model: 'system', messages: [{ role: 'user', content: frame }] }
+}
+
+console.log('Test 6 — manual regen: Update frame downgraded to Generate (anchor dropped)')
+{
+  reset()
+  fmUp = true
+  // refresh stays pending so manualRegen stays set while we drive the interceptor.
+  let resolveRefresh
+  const refreshGate = new Promise((resolve) => { resolveRefresh = resolve })
+  const sessionTitle = { refresh: () => refreshGate }
+  const { listener, commands } = harness(FM_ROUTE, { sessionTitle })
+  const regen = commands.find((c) => c.name === 'session-title-regen')
+  check('regen command registered', regen !== undefined)
+
+  const conversation = [{ role: 'user', content: 'hello' }]
+  const anchor = { title: '插件', source: { kind: 'provider' } }
+  const options = updateOptions(conversation, anchor)
+
+  // Kick off the manual regen; the handler sets manualRegen synchronously.
+  const invocation = { agent: { session: { id: 's1' } }, signal: new AbortController().signal }
+  const regenPromise = regen.handler(invocation)
+
+  const next = async function* () { yield { id: 't' } }
+  await collect(listener(options, next))
+
+  const frameText = options.messages[0].content
+  check('frame downgraded to Generate prefix',
+    frameText.startsWith('Generate the session title from this JSON array of human messages:\n'),
+    frameText.slice(0, 60))
+  const body = JSON.parse(frameText.slice(frameText.indexOf('\n') + 1))
+  check('anchor dropped: body is bare message array',
+    Array.isArray(body) && body.length === 1 && body[0].content === 'hello',
+    JSON.stringify(body))
+
+  resolveRefresh({ title: '新标题' })
+  await regenPromise
+
+  // After the regen settles the flag is cleared: a later Update frame passes through.
+  const options2 = updateOptions(conversation, anchor)
+  await collect(listener(options2, next))
+  check('after regen, Update frame untouched', options2.messages[0].content.startsWith('Update the session title'))
+}
+
+console.log('Test 7 — no manual regen in flight: Update frame keeps its anchor')
+{
+  reset()
+  fmUp = true
+  const { listener } = harness(FM_ROUTE)
+  const conversation = [{ role: 'user', content: 'hello' }]
+  const anchor = { title: '插件', source: { kind: 'provider' } }
+  const options = updateOptions(conversation, anchor)
+  const before = options.messages[0].content
+  const next = async function* () { yield { id: 'u' } }
+  await collect(listener(options, next))
+  check('Update frame passes through unchanged', options.messages[0].content === before)
+  const body = JSON.parse(before.slice(before.indexOf('\n') + 1))
+  check('anchor preserved', body.currentTitle !== undefined && body.currentTitle.title === '插件', JSON.stringify(body))
 }
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`)

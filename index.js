@@ -21,6 +21,8 @@ export const inject = ['commands']
 
 /** Prefix the stock title providers use to frame the conversation JSON. */
 const TITLE_FRAME = /^(?:Generate|Update) the session title from this JSON (?:array of human messages|object)/
+/** Generate-frame prefix (no anchor); used to force a fresh title on manual regen. */
+const GENERATE_FRAME_PREFIX = 'Generate the session title from this JSON array of human messages:\n'
 /** Tokens reserved for the system instruction plus model output (conservative). */
 const OUTPUT_RESERVE_TOKENS = 512
 /** Fallback tokens-per-char estimate (CJK-heavy) when tokenMeter is unavailable. */
@@ -38,6 +40,8 @@ const FM_OUTPUT_TAIL_BYTES = 32768
 
 /** In-flight `fm serve` spawn guard: { handle, port } while a spawned server is alive. */
 let fmSpawn = null
+/** Set while a manual `/session-title-regen` is in flight, so the interceptor drops the anchor. */
+let manualRegen = false
 
 export function apply(ctx) {
   registerRegen(ctx)
@@ -57,13 +61,18 @@ function registerRegen(ctx) {
         return { kind: 'error', text: 'Session title service unavailable.' }
       }
       const session = invocation.agent.session
-      return titles.refresh(session, invocation.signal).then(
-        (snapshot) => snapshot === undefined
-          // No eligible prompts: nothing to regenerate; success no-op.
-          ? { kind: 'success', text: 'No eligible prompts; title unchanged.' }
-          : { kind: 'success', text: snapshot.title },
-        (error) => ({ kind: 'error', text: String(error?.message ?? error) }),
-      )
+      // Mark a manual regen in flight so the interceptor drops the title anchor and
+      // forces a fresh generation instead of the provider re-using the old title.
+      manualRegen = true
+      return titles.refresh(session, invocation.signal)
+        .finally(() => { manualRegen = false })
+        .then(
+          (snapshot) => snapshot === undefined
+            // No eligible prompts: nothing to regenerate; success no-op.
+            ? { kind: 'success', text: 'No eligible prompts; title unchanged.' }
+            : { kind: 'success', text: snapshot.title },
+          (error) => ({ kind: 'error', text: String(error?.message ?? error) }),
+        )
     },
   })
 }
@@ -235,8 +244,8 @@ function trimConversation(ctx, conversation, budget) {
 
 /**
  * Analyse a streaming request: whether it is a title request, the reframed messages
- * when it exceeds the route window (otherwise undefined), and the resolved route.
- * Never throws to the caller.
+ * when the frame must be rewritten (manual-regen anchor drop and/or window trim,
+ * otherwise undefined), and the resolved route. Never throws to the caller.
  */
 function analyzeTitleRequest(ctx, options) {
   const messages = options && options.messages
@@ -258,25 +267,38 @@ function analyzeTitleRequest(ctx, options) {
     return { isTitle: true, trimmed: undefined, route: undefined }
   }
 
+  // When a manual regen is in flight, downgrade an Update frame to a Generate frame:
+  // drop the anchor (currentTitle) so the provider regenerates a fresh title instead
+  // of locking onto the previous one. Verified: leftover stability lines in the
+  // system prompt do not suppress regeneration once the user message carries no anchor.
+  let prefix = parsed.prefix
+  let currentTitle = parsed.currentTitle
+  let frameChanged = false
+  if (manualRegen && currentTitle !== undefined) {
+    prefix = GENERATE_FRAME_PREFIX
+    currentTitle = undefined
+    frameChanged = true
+  }
+
+  let conversation = parsed.conversation
   const route = resolveRoute(ctx, options.provider, options.model)
   const window = route.contextWindow
-  let trimmed
   if (window !== undefined && window > 0) {
     const budget = window - OUTPUT_RESERVE_TOKENS
-    if (budget > 0) {
-      const conversation = parsed.conversation
-      if (estimateTokens(ctx, conversation) > budget) {
-        const trimmedConversation = trimConversation(ctx, conversation, budget)
-        if (trimmedConversation.length < conversation.length) {
-          const rebuilt = buildFrame(parsed.prefix, parsed.currentTitle, trimmedConversation)
-          const nextMessages = messages.slice()
-          nextMessages[index] = rebuildMessage(messages[index], rebuilt)
-          trimmed = nextMessages
-        }
+    if (budget > 0 && estimateTokens(ctx, conversation) > budget) {
+      const trimmedConversation = trimConversation(ctx, conversation, budget)
+      if (trimmedConversation.length < conversation.length) {
+        conversation = trimmedConversation
+        frameChanged = true
       }
     }
   }
-  return { isTitle: true, trimmed, route }
+
+  if (!frameChanged) return { isTitle: true, trimmed: undefined, route }
+  const rebuilt = buildFrame(prefix, currentTitle, conversation)
+  const nextMessages = messages.slice()
+  nextMessages[index] = rebuildMessage(messages[index], rebuilt)
+  return { isTitle: true, trimmed: nextMessages, route }
 }
 
 /** Replace a message's text content while preserving its content shape. */
