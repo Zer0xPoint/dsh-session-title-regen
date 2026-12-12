@@ -23,4 +23,4 @@
 
 ## Apple 本地模型
 
-`/session-title-ondevice` 检测 Apple 的 `fm` 工具并探测本地 `fm serve` 端点（`/health`），报告 `fmFound`、`healthy`、`port`（可附参数，默认 1976）与近似 `window`。要用本地模型作标题路由，需在 profile 注册 provider 并钉住标题路由——见 README「Using the Apple on-device model for titles」。交互式模型选择页留待后续版本。
+`/session-title-ondevice` 检测 Apple 的 `fm` 工具并探测本地 `fm serve` 端点（`/health`），报告 `fmFound`、`healthy`、`port`（可附参数，默认 1976）与近似 `window`。要用本地模型作标题路由，需在 profile 注册 provider 并钉住标题路由——见 README「Using the Apple on-device model for titles」。`fm serve` 本身由插件按需托管（v0.3）：标题请求命中本地 1976 路由时自动探测、按需拉起并等待就绪，无需手动启动、无 launchd、零系统改动；服务随 DSH 存活，停止后下次标题请求自动重启，且只托管默认端口、不会误拉到其它本地路由。交互式模型选择页留待后续版本。

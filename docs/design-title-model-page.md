@@ -164,6 +164,6 @@ manual route config; page deferred). version 0.0.2. npm/marketplace separate.
 ## Assumptions & open risks
 - Title-request detection heuristic is version-fragile; a miss degrades safely to pass-through.
 - Window rule (4096/8192) from TN3193/apfel; page override backs off measured deviation.
-- `fm serve` lifecycle is user-managed (v1); auto-hosting deferred.
+- `fm serve` lifecycle: user-managed in v0.2; **auto-hosting shipped in v0.3** — the plugin probes and spawns `fm serve` on demand for the local port-1976 title route, waits for `/health`, and re-spawns if it stops (no launchd, no system changes).
 - Windows/Linux have no `fm` → on-device path is macOS-only; plugin stays portable.
 - `settings.section` dedicated page (v2) needs runtime verification of plugin-rendered content.
