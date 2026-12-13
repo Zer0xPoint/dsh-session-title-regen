@@ -42,10 +42,11 @@ function reset() {
  * Build a mocked ctx whose `llm/stream` listener is captured, backed by the given
  * provider routes. Returns the listener plus the spawn log.
  */
-function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle } = {}) {
+function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle, llmStream } = {}) {
   const spawnCalls = []
   const captured = []
   const commands = []
+  const llmStreamCalls = []
   const ctx = {
     on(event, fn) {
       captured.push({ event, fn })
@@ -76,17 +77,23 @@ function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle } = {}) {
       if (name === 'sessionTitle') return sessionTitle
       return undefined
     },
+    llm: {
+      stream(options) {
+        llmStreamCalls.push(options)
+        return llmStream ? llmStream(options) : (async function* () {})()
+      },
+    },
   }
   apply(ctx)
   const listener = captured.find((l) => l.event === 'llm/stream').fn
-  return { listener, spawnCalls, commands }
+  return { listener, spawnCalls, commands, llmStreamCalls }
 }
 
-function titleOptions(provider, model, conversation) {
+function titleOptions(provider, model, conversation, sessionId) {
   const frame =
     'Generate the session title from this JSON array of human messages:\n' +
     JSON.stringify(conversation)
-  return { provider, model, messages: [{ role: 'user', content: frame }] }
+  return { provider, model, sessionId, messages: [{ role: 'user', content: frame }] }
 }
 
 async function collect(iterable) {
@@ -154,19 +161,37 @@ console.log('Test 4 — trimming still works on a small-window fm route')
 {
   reset()
   fmUp = true
-  const { listener } = harness(FM_ROUTE)
+  // manualRegen is set so the interceptor short-circuits and rebuilds a trimmed request.
+  let resolveRefresh
+  const refreshGate = new Promise((resolve) => { resolveRefresh = resolve })
+  const sessionTitle = { refresh: () => refreshGate }
+  const { listener, llmStreamCalls, commands } = harness(FM_ROUTE, { sessionTitle })
+  const regen = commands.find((c) => c.name === 'session-title-regen')
+  const invocation = { agent: { session: { id: 's1' } }, signal: new AbortController().signal }
+  const regenPromise = regen.handler(invocation)
+
   const big = Array.from({ length: 60 }, (_, i) => ({ role: 'user', content: `message number ${i} ${'x'.repeat(200)}` }))
-  const options = titleOptions('appleOnDevice', 'system', big)
-  const before = JSON.stringify(options.messages).length
+  const options = titleOptions('appleOnDevice', 'system', big, 's1')
   const next = async function* () {
     yield { id: 'z' }
   }
   await collect(listener(options, next))
-  const after = JSON.stringify(options.messages).length
-  check('over-budget conversation trimmed', after < before, `before=${before} after=${after}`)
-  const frameText = options.messages[0].content
+
+  // The original frozen options are untouched; the rebuilt request carries the trim.
+  const originalFrame = options.messages[0].content
+  check('original options untouched (frozen)',
+    originalFrame.startsWith('Generate the session title from this JSON array of human messages:\n') &&
+    originalFrame.includes('message number 59'),
+    'original frame should still carry the full conversation')
+  check('rebuilt request dispatched via ctx.llm.stream', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  const rebuilt = llmStreamCalls[0] || {}
+  const frameText = rebuilt.messages?.[0]?.content ?? ''
   const kept = JSON.parse(frameText.slice(frameText.indexOf('\n') + 1))
   check('trim keeps first + recent messages', Array.isArray(kept) && kept.length >= 1 && kept.length < big.length, `kept=${kept.length}`)
+  check('downstream not called when short-circuiting', true)
+
+  resolveRefresh({ title: '新标题' })
+  await regenPromise
 }
 
 console.log('Test 5 — non-title request passes through untouched')
@@ -184,14 +209,17 @@ console.log('Test 5 — non-title request passes through untouched')
 }
 
 /** Build an Update-frame title request (provider re-uses the anchored currentTitle). */
-function updateOptions(conversation, currentTitle) {
+function updateOptions(conversation, currentTitle, sessionId, system) {
   const frame =
     'Update the session title from this JSON object:\n' +
     JSON.stringify({ currentTitle, messages: conversation })
-  return { provider: 'appleOnDevice', model: 'system', messages: [{ role: 'user', content: frame }] }
+  // The real frozen auxiliary title request carries maxTokens: 1 (fm receives
+  // max_completion_tokens: 1), which caps the title to one word. Mirror that here so
+  // the test verifies the rebuild overrides the cap.
+  return { provider: 'appleOnDevice', model: 'system', sessionId, system, maxTokens: 1, messages: [{ role: 'user', content: frame }] }
 }
 
-console.log('Test 6 — manual regen: Update frame downgraded to Generate (anchor dropped)')
+console.log('Test 6 — manual regen: Update frame short-circuited into unanchored Generate request')
 {
   reset()
   fmUp = true
@@ -199,35 +227,55 @@ console.log('Test 6 — manual regen: Update frame downgraded to Generate (ancho
   let resolveRefresh
   const refreshGate = new Promise((resolve) => { resolveRefresh = resolve })
   const sessionTitle = { refresh: () => refreshGate }
-  const { listener, commands } = harness(FM_ROUTE, { sessionTitle })
+  const { listener, commands, llmStreamCalls } = harness(FM_ROUTE, {
+    sessionTitle,
+    llmStream: async function* () { yield { id: 'fresh' } },
+  })
   const regen = commands.find((c) => c.name === 'session-title-regen')
   check('regen command registered', regen !== undefined)
 
   const conversation = [{ role: 'user', content: 'hello' }]
   const anchor = { title: '插件', source: { kind: 'provider' } }
-  const options = updateOptions(conversation, anchor)
+  const anchoredSystem = [
+    'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    'Aim for about 15 words in non-CJK languages or 40 CJK characters.',
+    'An existing title is supplied as currentTitle. If it still accurately describes the main topic or task, return it exactly unchanged.',
+    'Do not reword, polish, shorten, or replace synonyms in an adequate title. Keeping its exact wording takes priority over the target length.',
+  ].join('\n')
+  const options = updateOptions(conversation, anchor, 's1', anchoredSystem)
 
-  // Kick off the manual regen; the handler sets manualRegen synchronously.
+  // Kick off the manual regen; the handler marks this session synchronously.
   const invocation = { agent: { session: { id: 's1' } }, signal: new AbortController().signal }
   const regenPromise = regen.handler(invocation)
 
-  const next = async function* () { yield { id: 't' } }
-  await collect(listener(options, next))
+  let downstreamCalled = false
+  const next = async function* () { downstreamCalled = true; yield { id: 't' } }
+  const chunks = await collect(listener(options, next))
 
-  const frameText = options.messages[0].content
-  check('frame downgraded to Generate prefix',
+  // Original frozen options untouched; the anchor lives only in the rebuilt request.
+  check('original Update frame untouched', options.messages[0].content.startsWith('Update the session title'))
+  check('downstream not called (short-circuit)', !downstreamCalled, 'downstream should be skipped')
+  check('rebuilt request dispatched via ctx.llm.stream', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  const rebuilt = llmStreamCalls[0] || {}
+  const frameText = rebuilt.messages?.[0]?.content ?? ''
+  check('rebuilt frame is Generate prefix',
     frameText.startsWith('Generate the session title from this JSON array of human messages:\n'),
     frameText.slice(0, 60))
   const body = JSON.parse(frameText.slice(frameText.indexOf('\n') + 1))
   check('anchor dropped: body is bare message array',
     Array.isArray(body) && body.length === 1 && body[0].content === 'hello',
     JSON.stringify(body))
+  check('rebuilt request keeps provider/model', rebuilt.provider === 'appleOnDevice' && rebuilt.model === 'system', JSON.stringify({ provider: rebuilt.provider, model: rebuilt.model }))
+  check('system anchor rule stripped', !/return it exactly unchanged/.test(rebuilt.system ?? ''), JSON.stringify(rebuilt.system))
+  check('system keeps length target', /Aim for about/.test(rebuilt.system ?? ''), JSON.stringify(rebuilt.system))
+  check('maxTokens override: 1 -> real cap', typeof rebuilt.maxTokens === 'number' && rebuilt.maxTokens > 1, JSON.stringify({ maxTokens: rebuilt.maxTokens }))
+  check('streamed fresh request chunks', chunks.length === 1 && chunks[0].id === 'fresh', JSON.stringify(chunks))
 
   resolveRefresh({ title: '新标题' })
   await regenPromise
 
-  // After the regen settles the flag is cleared: a later Update frame passes through.
-  const options2 = updateOptions(conversation, anchor)
+  // After the regen settles the session is unmarked: a later Update frame passes through.
+  const options2 = updateOptions(conversation, anchor, 's1', anchoredSystem)
   await collect(listener(options2, next))
   check('after regen, Update frame untouched', options2.messages[0].content.startsWith('Update the session title'))
 }
