@@ -4,7 +4,7 @@
 > 每个节点都实测插点取证，定位"标题只有一个单词"的真实断点。
 > 原则：每一步都要有运行证据，禁止无运行的推测。推测一律标注 `[推测]`。
 
-最后更新：2026-12-13（透传指令缺口修复：全部 on-device 标题请求中文化，见第八节）
+最后更新：2026-12-14（DSH 0.3.0-rc.1 升级后 client locale 重复注册错误修复，见第九节）
 
 ---
 
@@ -336,3 +336,58 @@ reframed=undefined → 走透传分支，不会二次重建（与手动路径既
 1. 中文首消息的短会话 → 中文标题（diag 出现 `language directive applied`，且短请求 `reframed=true`）。
 2. 离题消息 → 更新触发、标题为中文（旧话题中译或扩展属预期；需新话题标题用手动 regen）。
 3. 长会话自动更新、手动 regen 行为不回退（第七节清单仍成立）。
+
+---
+
+## 九、2026-12-14 DSH 0.3.0-rc.1 升级：client locale 重复注册错误（client.js）
+
+### 现象
+
+升级 DSH 至 0.3.0-rc.1 后插件报错：
+`dsh-session-title-regen: locale namespace "sessionTitleRegen" already has locale "zh"`。
+右键菜单项「重新生成会话标题」随之消失（apply 在 locale 步骤抛出，后续 slots.inject 未执行）。
+
+### 定位证据（全部源码取证，运行态核对）
+
+1. **抛出点**：`dsh-client-locale/src/client/index.ts` L419-423 —— `register` 对已占位的
+   (ns, locale) 直接抛错（文档注释：single occupant，一个 namespace 的文本只有一个 owner）。
+2. **触发路径**：`dsh-client-modules/src/client/entries.ts` —— `reconcile()` 发现模块 rev
+   变化（L312）即走 `replace()`（L266-280）：`tearDownEntryFiber` .dispose fiber →
+   `modules.import` 重新导入代码 → `entry.refresh()` 重跑 apply()。DSH 升级会重新生成
+   boot manifest 的 revision，客户端模块随之进入 replace 周期；此后 FAILED fiber 每次
+   reconcile 还会经 `fiber.update`（L318）重试并再次抛出。整页刷新只能临时消除（locale
+   注册表是内存态、刷新即清空），下一次 replace 周期（升级、link 目录文件变化）再触发。
+3. **本插件缺陷**：client.js 在 apply() 里直接调 `ctx.locale.register(NS, 'zh'|'en', …)`，
+   返回的 disposer 被丢弃、未挂 ctx.effect —— fiber dispose 时 locale 注册存活，重导入后
+   第二次 apply 的第一个 `register('zh')` 即抛错。
+4. **运行态核对**：cordis_inspect 查 `sidebar.workspaces.session.menu.item` slot occupants
+   为空 —— 证实 apply 在 locale 步骤中断。
+5. **生态对照**：dsh-auto-review、dsh-our-free-model、dsh-skills-manager 在 0.3.0-rc.1 上
+   均用 `ctx.effect(() => ctx.locale.register(NS, { zh, en }, label)` 模式，无此报错。
+
+### 修复（client.js）
+
+1. locale 注册包进 `ctx.effect(…, 'dsh-session-title-regen: dictionaries')`：dispose 时
+   执行 register 返回的 disposer（注册移除），再激活时重注册，replace 周期收敛。
+2. **陈旧占位容忍（自愈）**：逐语言注册 + 捕获 `already has locale` ——升级当刻页面上
+   留着旧代码注册、无 disposer 的字典，若不容忍则新代码 apply 仍抛错、必须整页刷新。
+   容忍后：内容相同则原地保留，无需刷新即自愈；部分陈旧（仅 zh）时 en 仍正常注册。
+   非重复类错误照常上抛。
+3. `ctx.slots.inject(…)` 同样包进 `ctx.effect(…, 'dsh-session-title-regen: menu item')`
+   ——注入的 disposer 原先同样被丢弃，属同一生命周期漏洞，一并修复。
+4. 组件逻辑、slot id、order 500、命令调用均不变；host 侧 index.js 不涉及 locale，无需改动。
+
+### 验证
+
+- `test/client-lifecycle.test.mjs`：模拟 dispose → 重导入 多轮激活周期。旧模式（直接
+  register）第二轮激活抛错（负对照，证明测试能抓住回归）；新模式三轮周期全部通过，
+  且每轮断言：zh/en 字典在册、菜单项注册、组件渲染出 menuitem 按钮、点击派发
+  `/session-title-regen`、dispose 后字典与注入清空。Test 3 覆盖陈旧占位自愈：
+  全陈旧（zh+en 无 disposer）与部分陈旧（仅 zh）两种迁移态下 apply 均不抛错、
+  菜单正常注册、后续周期收敛。
+- 执行结果（2026-12-14，Node v22.11.0）：
+  - `node --check client.js` 通过；
+  - `node test/client-lifecycle.test.mjs`：Test 1 OK（负对照复现抛错）、Test 2 OK（三轮周期）；
+  - `node test/interceptor.test.mjs`：全部通过（host 侧无回归）。
+- 用户重启验证清单：① 无插件错误提示；② 会话右键菜单出现「重新生成会话标题」；
+  ③ 点击后标题按既有链路更新；④ 设置页语言切换 zh/en 菜单文案正确。

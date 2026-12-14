@@ -6,6 +6,16 @@
  * Archive action) and executes the host /session-title-regen command for that
  * session. Feedback is silent: the refreshed sidebar title is the signal;
  * failures are logged to the console only.
+ *
+ * Registrations are fiber-lifecycle bound (required since DSH 0.3.0-rc.1):
+ * the client module system tears the fiber down and re-imports this module on
+ * every profile recomposition that changes the module revision (DSH upgrade,
+ * file change in a linked package). Service state outlives the fiber, and
+ * locale.register throws on a duplicate (ns, locale) occupant, so the
+ * dictionaries and the slot injection are tied to the fiber with ctx.effect:
+ * disposal removes them, re-activation re-registers cleanly. Dictionaries
+ * additionally tolerate a stale occupant left by a pre-fix cycle (identical
+ * content kept in place), so the plugin self-heals without a page reload.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-session-title-regen',
@@ -16,10 +26,29 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'remote', 'remote.commands'],
       apply(ctx) {
-        ctx.locale.register(NS, 'zh', { regenerateTitle: '重新生成会话标题' })
-        ctx.locale.register(NS, 'en', { regenerateTitle: 'Regenerate session title' })
+        // Fiber-lifecycle-bound registration. The dictionaries tolerate a
+        // stale occupant left by a pre-fix activation cycle (fiber disposed,
+        // registration survived without a disposer): the content is ours and
+        // identical, so keep it instead of failing the whole activation.
+        const dictionaries = {
+          zh: { regenerateTitle: '重新生成会话标题' },
+          en: { regenerateTitle: 'Regenerate session title' },
+        }
+        ctx.effect(() => {
+          const disposers = []
+          for (const [locale, dict] of Object.entries(dictionaries)) {
+            try {
+              disposers.push(ctx.locale.register(NS, locale, dict))
+            } catch (err) {
+              if (!/already has locale/.test(String(err?.message ?? err))) throw err
+            }
+          }
+          return () => {
+            for (const dispose of disposers.splice(0)) dispose()
+          }
+        }, 'dsh-session-title-regen: dictionaries')
         const t = ctx.locale.bind(NS)
-        ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register(
+        ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register(
           { name: 'sidebar.workspaces.session.menu.item', id: 'session-title-regen', order: 500 },
           ({ sessionId, useMenuOpenState }) => {
             const [, setMenuOpen] = useMenuOpenState()
@@ -42,7 +71,7 @@ window.__ModuleLoader__.load({
               },
             }, t('regenerateTitle'))
           },
-        ))
+        )), 'dsh-session-title-regen: menu item')
       },
     }
   },
