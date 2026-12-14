@@ -4,7 +4,7 @@
 > 每个节点都实测插点取证，定位"标题只有一个单词"的真实断点。
 > 原则：每一步都要有运行证据，禁止无运行的推测。推测一律标注 `[推测]`。
 
-最后更新：2026-12-12 22:40 CST（进程 pid 83244，GUI 端口 58732，fm pid 83420）
+最后更新：2026-12-13（透传指令缺口修复：全部 on-device 标题请求中文化，见第八节）
 
 ---
 
@@ -245,3 +245,94 @@ fm 实际窗口仍由 fm 自己把关；配置里的 contextWindow 只是 pi-ai 
 2. `/tmp/fm-capture.log` 最新 BODY `max_completion_tokens` > 1（应为 128）
 3. diag `model returned text=…` 为完整长标题（非单词）
 4. GUI 标题显示为长标题
+
+---
+
+## 七、2026-12-13 自动标题请求修复 + 全请求中文化
+
+> 研究自动标题请求逻辑后确认：自动更新失败的根因是**自动请求即使算出了裁剪（reframed），
+> 拦截器也只把它交给 `onDeviceTitleStream` 透传，reframed 被整个丢弃** → 实际发出未裁剪的
+> 原始冻结请求 → 超长输入超 fm 4096 窗口 → fm `500 transcript exceeded the model's context
+> size` → `provider.generate` 抛错 → `runProvider` 不落库（它只在成功后无条件 append）。
+> 手动 regen 因走重建+派发（裁剪 + maxTokens=128）而成功——这就是"手能动、自动不能"的差异。
+
+### 改动（index.js）
+
+1. **分流放宽**（`registerInterceptor`）：原条件 `isTitle && manual && reframed` 改为
+   `isTitle && reframed`。任何带 reframed 的标题请求（手动丢锚点 / 自动裁剪）都走
+   `rebuiltTitleStream` 重建+派发，自动超长请求因此被裁剪（修 fm 500）+ maxTokens=128（修单词）。
+   无 reframed 的短请求仍透传（ensureFm + next）。
+2. **函数更名**：`manualTitleStream` → `rebuiltTitleStream`（现服务手动+自动），diag 前缀
+   `manual regen:` → `title rebuild:`。
+3. **中文化**：新增 `applyLanguageDirective`，在 `rebuildTitleRequest` 里把官方 system prompt 的
+   `Use the language of the messages.` 替换为 `Always write the title in Chinese (简体中文), …`。
+   best-effort：措辞变化找不到该行则原样保留。手动/自动重建请求都应用。
+
+### 锚点决策（B-保锚）
+
+自动请求保留锚点（Update 帧 + 锚点规则），仅裁剪 + 中文化；手动 regen 丢锚点。防标题 churn。
+`[推测]` 若既有标题为英文且主题未变，锚点"保持原词"可能与中文化指令冲突，但该场景少见，
+且可手动 regen 修正。
+
+### 递归安全
+
+重建后经 `ctx.llm.stream(rebuilt)` 再入拦截器时，裁剪后的对话已 fits budget、锚点已处理，
+reframed=undefined → 走透传分支，不会二次重建（与手动路径既有行为一致）。
+
+### 验证清单
+
+1. diag 自动请求出现 `title rebuild: … language directive applied (force Chinese)`。
+2. 长会话自动更新能落库（session 日志出现新的 `session/title`）。
+3. 标题为中文、非单词。
+4. 短会话标题不回退；手动 regen 仍正常。
+
+## 八、2026-12-13 透传指令缺口：短对话英文标题（实测后修复）
+
+> 用户重启后在新会话（session-aafec401）实测，暴露第七节修复的覆盖缺口：
+> **中文化指令只注入重建请求，而短对话的标题请求走透传，指令根本没生效。**
+
+### 实测证据（session-aafec401 会话日志 + diag）
+
+| 时间（本地） | 事件 | 结果 |
+|---|---|---|
+| 10:57:12 | 首条消息「从1数到10」（中文），fallback 标题「从1数到10」 | 中文（fallback 正常） |
+| 10:57:15 | 首次 provider 生成（diag：`reframed=false` 透传） | **'Number Sequence'（英文）** —— fm 无视官方 "Use the language of the messages"，对中文消息输出英文 |
+| 10:58:06 | 离题消息「我是谁？我适合做什么？」，更新触发（LLM-REQUEST 有记录） | 更新正常触发 |
+| 10:58:09 | provider 提交（nMsgs=2，模型看到新消息） | **仍为 'Number Sequence'** —— 官方 Update 帧的 4 条反抖动规则 + fm 模型 → 锚点粘性 |
+
+根因（代码层）：`analyzeTitleRequest` 只在 `frameChanged || systemChanged`（手动去锚 /
+超预算裁剪）时置 `reframed`；短对话自动更新 `reframed=undefined` → 透传分支 →
+`applyLanguageDirective` 与 `maxTokens=128` 覆盖都不生效。
+
+### fm 验证（2026-12-13，全部 status=200，指令=替换语言行）
+
+| # | 场景 | fm 输出 | 结论 |
+|---|---|---|---|
+| H | 中文首消息 + 指令（Generate） | 「从1到10的编程助手交流」 | 问题 1 可被指令修复（`**` 包裹由 provider `titleFromOutput` 剥掉） |
+| G | 英文锚点 + 指令 + 离题中文消息（Update） | 「编号序列」（旧话题中译） | 语言被强制，但话题粘性仍在 |
+| I | 中文锚点 + 指令 + 离题消息 | 锚点原样保留 | 反抖动规则 1/2/4 压过指令 |
+| J | G + 话题变更条款 | 「从1到10的序列分析」（仍旧话题） | **条款无效，不采纳** |
+| K | 条款 + 中文锚点 + 同话题追问 | 锚点保留 | 条款无抖动收益，仅存档 |
+
+### 修复（index.js）
+
+1. 新增 `LANGUAGE_LINE_MARKER` 常量（与 `applyLanguageDirective` 共用，消除重复字面量）。
+2. `analyzeTitleRequest` 增加 `needsDirective`：on-device 路由 + system 为字符串 +
+   尚不含 `LANGUAGE_DIRECTIVE` + 含语言行。它与 `frameChanged || systemChanged` 一起
+   决定 `reframed`；仅指令成立时打 diag `analyze: … rebuild for directive only`。
+   `rebuildTitleRequest` 无需改动：指令注入与 `maxTokens=128` 已无条件生效。
+3. **递归收敛**：重建请求 system 已含指令 → 重入拦截器 `needsDirective=false` → 透传。
+4. **降级**：provider 措辞变化、语言行找不到 → `needsDirective=false` → 透传，不会无限重建。
+5. 非 on-device 路由与无 system 字符串的请求不受影响（仍透传）。
+
+### 问题 2 的设计边界（不改代码）
+
+离题消息在 B-保锚 下保留锚点话题：英文锚点会被强制中译（G 的「编号序列」），中文锚点
+原样保留（I）。话题变更条款经 J 实测对 fm 无效。话题真正变化时的可靠手段是手动
+`/session-title-regen`（丢锚点 + 去锚点规则，09:16 / 10:24 两次实测均产生全新标题）。
+
+### 验证清单（用户重启后）
+
+1. 中文首消息的短会话 → 中文标题（diag 出现 `language directive applied`，且短请求 `reframed=true`）。
+2. 离题消息 → 更新触发、标题为中文（旧话题中译或扩展属预期；需新话题标题用手动 regen）。
+3. 长会话自动更新、手动 regen 行为不回退（第七节清单仍成立）。

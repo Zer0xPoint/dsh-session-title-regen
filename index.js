@@ -134,8 +134,9 @@ function registerRegen(ctx) {
 /**
  * Observe every streaming model call. The request `options` arrive deep-frozen
  * (DSH freezes auxiliary title requests before dispatch), so the interceptor can
- * never rewrite them in place; instead, for a manual regen it short-circuits the
- * waterfall: it builds its own unanchored Generate request, ensures the on-device
+ * never rewrite them in place; instead, for any title request that needs a rewrite
+ * (a manual regen's anchor drop and/or a window trim, manual or automatic), it
+ * short-circuits the waterfall: it builds its own request, ensures the on-device
  * service is up, and yields that request's chunks in place of the downstream
  * stream. Every other request passes through unchanged, with the on-device
  * service ensured first when the route targets it. Any failure steps aside (the
@@ -154,14 +155,18 @@ function registerInterceptor(ctx) {
     if (analysis.isTitle) {
       diag(`interceptor: title request provider=${options.provider} model=${options.model} sessionId=${options.sessionId} manualRegen=${manual} route.baseURL=${analysis.route?.baseURL} isOnDevice=${isOnDeviceBaseURL(analysis.route?.baseURL)} reframed=${analysis.reframed !== undefined}`)
     }
-    // Manual regen: short-circuit with our own unanchored Generate request so the
-    // provider cannot re-use the anchored title (the frozen request cannot be edited).
-    if (analysis.isTitle && manual && analysis.reframed !== undefined) {
-      const isOnDevice = analysis.route !== undefined && isOnDeviceBaseURL(analysis.route.baseURL)
-      return manualTitleStream(ctx, options, analysis.reframed, isOnDevice, next)
+    const isOnDevice = analysis.route !== undefined && isOnDeviceBaseURL(analysis.route.baseURL)
+    // Any title request with a reframed payload — a manual regen's anchor drop and/or
+    // a window trim, for manual or automatic updates — is rebuilt and dispatched by us,
+    // so the anchor handling, trim, maxTokens override, and the Chinese language
+    // directive all apply. The frozen request cannot be edited, so we short-circuit the
+    // waterfall with our own rebuilt request instead.
+    if (analysis.isTitle && analysis.reframed !== undefined) {
+      return rebuiltTitleStream(ctx, options, analysis.reframed, isOnDevice, next)
     }
-    // On-device route: ensure the model service is running before the title streams.
-    if (analysis.isTitle && analysis.route && isOnDeviceBaseURL(analysis.route.baseURL)) {
+    // On-device route with nothing to rewrite: ensure the model service is running,
+    // then pass the frozen request through unchanged.
+    if (analysis.isTitle && isOnDevice) {
       diag('interceptor: on-device route, calling ensureFm')
       return onDeviceTitleStream(ctx, next)
     }
@@ -170,28 +175,29 @@ function registerInterceptor(ctx) {
 }
 
 /**
- * Manual-regen stream: build a fresh unanchored Generate request from the reframed
- * analysis, ensure the on-device service when the route targets it, and yield the
- * fresh request's chunks (short-circuiting the waterfall so the anchored request
- * never streams). Degrades to a plain pass-through when the rebuild fails, so
- * titling still attempts the original request.
+ * Rebuilt-title stream: build a fresh title request from the reframed analysis (the
+ * frame and system carry the anchor handling and trim decided upstream), ensure the
+ * on-device service when the route targets it, and yield the fresh request's chunks
+ * (short-circuiting the waterfall so the frozen request never streams). Used for both
+ * manual regens and automatic updates that need a rewrite. Degrades to a plain
+ * pass-through when the rebuild fails, so titling still attempts the original request.
  */
-async function* manualTitleStream(ctx, options, reframed, isOnDevice, next) {
+async function* rebuiltTitleStream(ctx, options, reframed, isOnDevice, next) {
   try {
     const rebuilt = rebuildTitleRequest(options, reframed)
     if (isOnDevice) {
       try {
         await ensureFm(ctx, ONDEVICE_DEFAULT_PORT)
       } catch (err) {
-        diag(`manual regen: on-device ensure failed: ${err?.message ?? err}`)
+        diag(`title rebuild: on-device ensure failed: ${err?.message ?? err}`)
       }
     }
-    diag(`manual regen: dispatching unanchored Generate request provider=${rebuilt.provider} model=${rebuilt.model} maxTokens=${rebuilt.maxTokens} systemHasAnchorRule=${/return it exactly unchanged/.test(rebuilt.system ?? '')}`)
+    diag(`title rebuild: dispatching rebuilt title request provider=${rebuilt.provider} model=${rebuilt.model} maxTokens=${rebuilt.maxTokens} systemHasAnchorRule=${/return it exactly unchanged/.test(rebuilt.system ?? '')}`)
     // Diagnostic: log the actual frame + system being sent to the model
     const userMsg = rebuilt.messages.find(m => m.role === 'user')
     const frameText = typeof userMsg?.content === 'string' ? userMsg.content : JSON.stringify(userMsg?.content)
-    diag(`manual regen: frame preview (first 160 chars): ${frameText?.slice(0, 160)}`)
-    diag(`manual regen: system preview (first 200 chars): ${String(rebuilt.system ?? '').slice(0, 200)}`)
+    diag(`title rebuild: frame preview (first 160 chars): ${frameText?.slice(0, 160)}`)
+    diag(`title rebuild: system preview (first 200 chars): ${String(rebuilt.system ?? '').slice(0, 200)}`)
     // Diagnostic: capture what the model actually returns, so we can tell whether the
     // short title comes from the model or from DSH's downstream handling.
     let outText = ''
@@ -204,12 +210,12 @@ async function* manualTitleStream(ctx, options, reframed, isOnDevice, next) {
         yield chunk
       }
     } catch (err) {
-      diag(`manual regen: stream error: ${err?.message ?? err}`)
+      diag(`title rebuild: stream error: ${err?.message ?? err}`)
       throw err
     }
-    diag(`manual regen: model returned finish=${finishKind} text=${JSON.stringify(outText.slice(0, 120))} (${outText.length} chars)`)
+    diag(`title rebuild: model returned finish=${finishKind} text=${JSON.stringify(outText.slice(0, 120))} (${outText.length} chars)`)
   } catch (err) {
-    diag(`manual regen: rebuild/dispatch failed, falling back to pass-through: ${err?.message ?? err}`)
+    diag(`title rebuild: rebuild/dispatch failed, falling back to pass-through: ${err?.message ?? err}`)
     yield* next()
   }
 }
@@ -457,7 +463,21 @@ function analyzeTitleRequest(ctx, options, manual) {
     }
   }
 
-  if (!frameChanged && !systemChanged) return { isTitle: true, reframed: undefined, route }
+  // On-device (fm) route: every title request must carry the Chinese directive —
+  // short conversations otherwise pass through untouched, and fm ignores the
+  // provider's "use the language of the messages" line for non-English input
+  // (verified: a Chinese first message still titled "Number Sequence"). Idempotent:
+  // the rebuilt request re-entering the interceptor already carries the directive,
+  // so needsDirective goes false and recursion converges. When the provider wording
+  // changed and the language line is gone, leave the request alone rather than
+  // rebuilding forever without being able to inject the directive.
+  const needsDirective = isOnDevice && typeof options.system === 'string'
+    && !options.system.includes(LANGUAGE_DIRECTIVE)
+    && options.system.includes(LANGUAGE_LINE_MARKER)
+  if (needsDirective && !frameChanged && !systemChanged) {
+    diag('analyze: on-device title request lacks Chinese directive -> rebuild for directive only')
+  }
+  if (!frameChanged && !systemChanged && !needsDirective) return { isTitle: true, reframed: undefined, route }
   const frame = buildFrame(prefix, currentTitle, conversation)
   return { isTitle: true, reframed: { index, frame, conversation, systemChanged }, route }
 }
@@ -480,6 +500,14 @@ function rebuildTitleRequest(options, reframed) {
   // contradictory instructions (keep the old title, but none is supplied).
   if (reframed.systemChanged && typeof options.system === 'string') {
     rebuilt.system = stripAnchorRules(options.system)
+  }
+  // Force Chinese titles on every rebuilt request (manual regen and automatic update):
+  // swap the provider's "use the language of the messages" line for an explicit
+  // Chinese directive. Best-effort; a provider wording change leaves the line intact.
+  if (typeof rebuilt.system === 'string') {
+    const directed = applyLanguageDirective(rebuilt.system)
+    if (directed !== rebuilt.system) diag('title rebuild: language directive applied (force Chinese)')
+    rebuilt.system = directed
   }
   // The frozen request carries maxTokens: 1 (fm receives max_completion_tokens: 1),
   // which caps the regenerated title to one word. Override it so the model can emit
@@ -504,6 +532,30 @@ function stripAnchorRules(system) {
   ]
   const lines = system.split('\n')
   const kept = lines.filter((line) => !ANCHOR_MARKERS.some((marker) => line.includes(marker)))
+  return kept.join('\n')
+}
+
+/**
+ * Force Chinese titles: replace the all-prompts provider's "Use the language of the
+ * messages." line with an explicit Chinese directive, so a title is Chinese regardless
+ * of the conversation's language. Matched by a stable substring (not exact equality);
+ * when the provider wording changes and the line is not found, the original is left
+ * untouched so titling still works (it just follows the message language).
+ */
+const LANGUAGE_DIRECTIVE = 'Always write the title in Chinese (简体中文), regardless of the language used in the messages.'
+/** The provider line the directive replaces; also the injection-possible probe for `analyzeTitleRequest`. */
+const LANGUAGE_LINE_MARKER = 'Use the language of the messages'
+function applyLanguageDirective(system) {
+  if (typeof system !== 'string') return system
+  const lines = system.split('\n')
+  let replaced = false
+  const kept = lines.map((line) => {
+    if (!replaced && line.includes(LANGUAGE_LINE_MARKER)) {
+      replaced = true
+      return LANGUAGE_DIRECTIVE
+    }
+    return line
+  })
   return kept.join('\n')
 }
 

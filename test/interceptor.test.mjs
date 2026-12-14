@@ -296,5 +296,120 @@ console.log('Test 7 — no manual regen in flight: Update frame keeps its anchor
   check('anchor preserved', body.currentTitle !== undefined && body.currentTitle.title === '插件', JSON.stringify(body))
 }
 
+console.log('Test 8 — automatic Update frame over budget: rebuilt (trim + keep anchor + Chinese directive), no manual regen')
+{
+  reset()
+  fmUp = true
+  const { listener, llmStreamCalls } = harness(FM_ROUTE, {
+    llmStream: async function* () { yield { id: 'auto' } },
+  })
+  // A long conversation so the on-device budget (2000 tokens) forces a trim. No manual
+  // regen is in flight, so this exercises the automatic path — the auto-update fix: an
+  // over-budget Update frame is now rebuilt (trimmed) instead of passed through raw.
+  const big = Array.from({ length: 60 }, (_, i) => ({ role: 'user', content: `message number ${i} ${'x'.repeat(200)}` }))
+  const anchor = { title: '插件', source: { kind: 'provider' } }
+  const systemWithLanguage = [
+    'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    'Use the language of the messages.',
+    'Aim for about 15 words in non-CJK languages or 40 CJK characters.',
+    'An existing title is supplied as currentTitle. If it still accurately describes the main topic or task, return it exactly unchanged.',
+  ].join('\n')
+  const options = updateOptions(big, anchor, 's-auto', systemWithLanguage)
+
+  let downstreamCalled = false
+  const next = async function* () { downstreamCalled = true; yield { id: 'd' } }
+  const chunks = await collect(listener(options, next))
+
+  check('automatic Update frame over budget is rebuilt (auto-update fix)', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  check('downstream not called (short-circuit)', !downstreamCalled)
+  const rebuilt = llmStreamCalls[0] || {}
+  const frameText = rebuilt.messages?.[0]?.content ?? ''
+  check('rebuilt frame keeps Update prefix (anchor preserved, B-保锚)',
+    frameText.startsWith('Update the session title'), frameText.slice(0, 60))
+  const body = JSON.parse(frameText.slice(frameText.indexOf('\n') + 1))
+  check('anchor preserved in rebuilt body',
+    body.currentTitle !== undefined && body.currentTitle.title === '插件', JSON.stringify(body.currentTitle))
+  check('trim applied: kept fewer messages than original',
+    Array.isArray(body.messages) && body.messages.length < big.length, `kept=${body.messages?.length}`)
+  check('language directive applied (Chinese), original language line gone',
+    /Always write the title in Chinese/.test(rebuilt.system ?? '') && !/Use the language of the messages/.test(rebuilt.system ?? ''),
+    JSON.stringify(rebuilt.system))
+  check('anchor rule kept (not stripped for automatic)',
+    /return it exactly unchanged/.test(rebuilt.system ?? ''), JSON.stringify(rebuilt.system))
+  check('maxTokens override: 1 -> real cap',
+    typeof rebuilt.maxTokens === 'number' && rebuilt.maxTokens > 1, JSON.stringify({ maxTokens: rebuilt.maxTokens }))
+  check('streamed rebuilt chunks', chunks.length === 1 && chunks[0].id === 'auto', JSON.stringify(chunks))
+}
+
+console.log('Test 9 — short on-device Update frame within budget: rebuilt for the Chinese directive only, converges on re-entry, degrades when the language line is absent')
+{
+  reset()
+  fmUp = true
+  const { listener, llmStreamCalls } = harness(FM_ROUTE, {
+    llmStream: async function* () { yield { id: 'dir' } },
+  })
+  // Short conversation: fits the on-device budget, no manual regen in flight. Before the
+  // directive-coverage fix this passed through untouched and fm titled a Chinese message
+  // in English ('Number Sequence', session-aafec401 live test).
+  const conversation = [{ role: 'user', content: '从1数到10' }, { role: 'user', content: '我是谁？我适合做什么？' }]
+  const anchor = { title: 'Number Sequence', source: { kind: 'provider' } }
+  const systemWithLanguage = [
+    'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    'Use the language of the messages.',
+    'Aim for about 15 words in non-CJK languages or 40 CJK characters.',
+    'An existing title is supplied as currentTitle. If it still accurately describes the main topic or task, return it exactly unchanged.',
+  ].join('\n')
+  const options = updateOptions(conversation, anchor, 's-dir', systemWithLanguage)
+
+  let downstreamCalled = false
+  const next = async function* () { downstreamCalled = true; yield { id: 'd' } }
+  const chunks = await collect(listener(options, next))
+
+  check('short Update frame is rebuilt for directive only', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  check('downstream not called (short-circuit)', !downstreamCalled)
+  const rebuilt = llmStreamCalls[0] || {}
+  const frameText = rebuilt.messages?.[0]?.content ?? ''
+  check('rebuilt frame keeps Update prefix (anchor preserved, B-保锚)',
+    frameText.startsWith('Update the session title'), frameText.slice(0, 60))
+  const body = JSON.parse(frameText.slice(frameText.indexOf('\n') + 1))
+  check('anchor preserved in rebuilt body',
+    body.currentTitle !== undefined && body.currentTitle.title === 'Number Sequence', JSON.stringify(body.currentTitle))
+  check('no trim: conversation intact',
+    Array.isArray(body.messages) && body.messages.length === conversation.length, `kept=${body.messages?.length}`)
+  check('language directive applied, original language line gone',
+    /Always write the title in Chinese/.test(rebuilt.system ?? '') && !/Use the language of the messages/.test(rebuilt.system ?? ''),
+    JSON.stringify(rebuilt.system))
+  check('anchor rule kept (not stripped for automatic)',
+    /return it exactly unchanged/.test(rebuilt.system ?? ''), JSON.stringify(rebuilt.system))
+  check('maxTokens override: 1 -> real cap',
+    typeof rebuilt.maxTokens === 'number' && rebuilt.maxTokens > 1, JSON.stringify({ maxTokens: rebuilt.maxTokens }))
+  check('streamed rebuilt chunks', chunks.length === 1 && chunks[0].id === 'dir', JSON.stringify(chunks))
+
+  // Convergence: the rebuilt request re-enters the interceptor; the directive is already
+  // in its system prompt, so needsDirective is false and it passes through — no loop.
+  let reentryDownstream = false
+  const next2 = async function* () { reentryDownstream = true; yield { id: 'p' } }
+  const chunks2 = await collect(listener(rebuilt, next2))
+  check('re-entry passes through (no second rebuild)', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  check('re-entry downstream called', reentryDownstream && chunks2.length === 1 && chunks2[0].id === 'p', JSON.stringify(chunks2))
+
+  // Degradation: provider wording changed (language line absent) -> nothing to inject,
+  // pass through instead of rebuilding forever.
+  reset()
+  fmUp = true
+  const { listener: listener2, llmStreamCalls: calls2 } = harness(FM_ROUTE, {
+    llmStream: async function* () { yield { id: 'x' } },
+  })
+  const systemNoLanguage = [
+    'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    'Aim for about 15 words in non-CJK languages or 40 CJK characters.',
+  ].join('\n')
+  const options2 = updateOptions(conversation, anchor, 's-dir2', systemNoLanguage)
+  let down2 = false
+  const next3 = async function* () { down2 = true; yield { id: 'q' } }
+  await collect(listener2(options2, next3))
+  check('language line absent: no rebuild, pass through', calls2.length === 0 && down2, `llmStreamCalls=${calls2.length}, downstream=${down2}`)
+}
+
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)
