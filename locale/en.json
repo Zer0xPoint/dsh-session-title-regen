@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Session title regen",
-    "description": "Adds a Regenerate session title item to each session's right-click menu, regenerating the title from the session's messages and unpinning manually-set titles so automatic titling resumes.",
+    "description": "Adds a Regenerate session title item to each session's right-click menu, and a settings page to choose the title model (Apple on-device / ANE or any configured route) for both automatic and manual titling.",
     "detail": "docs/DETAIL.md"
   }
 }

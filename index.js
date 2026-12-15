@@ -72,6 +72,14 @@ const FM_READY_TIMEOUT_MS = 15000
 const FM_PROBE_INTERVAL_MS = 400
 /** Bounded diagnostic tail kept for a spawned `fm serve`'s output streams. */
 const FM_OUTPUT_TAIL_BYTES = 32768
+/** Base path of the settings bridge the client reaches over HTTP (see registerBridge). */
+const BRIDGE_PREFIX = '/api/dsh-session-title-regen'
+/**
+ * The title provider config row that holds the title model (`provider`/`model`). The
+ * settings page reads/writes the selection here; the interceptor reroutes title requests
+ * to it. Matched by id first, then by config shape, so a renamed row still resolves.
+ */
+const TITLE_CONFIG_ID = 'optional-session-title-all-prompts'
 
 /** In-flight `fm serve` spawn guard: { handle, port } while a spawned server is alive. */
 let fmSpawn = null
@@ -91,6 +99,7 @@ export function apply(ctx) {
   registerRegen(ctx)
   registerInterceptor(ctx)
   registerOnDevice(ctx)
+  registerBridge(ctx)
 }
 
 /* ------------------------------------------------------------------ regen */
@@ -161,16 +170,21 @@ function registerInterceptor(ctx) {
     // so the anchor handling, trim, maxTokens override, and the Chinese language
     // directive all apply. The frozen request cannot be edited, so we short-circuit the
     // waterfall with our own rebuilt request instead.
+    let stream
     if (analysis.isTitle && analysis.reframed !== undefined) {
-      return rebuiltTitleStream(ctx, options, analysis.reframed, isOnDevice, next)
-    }
-    // On-device route with nothing to rewrite: ensure the model service is running,
-    // then pass the frozen request through unchanged.
-    if (analysis.isTitle && isOnDevice) {
+      stream = rebuiltTitleStream(ctx, options, analysis.reframed, isOnDevice, next)
+    } else if (analysis.isTitle && isOnDevice) {
+      // On-device route with nothing to rewrite: ensure the model service is running,
+      // then pass the frozen request through unchanged.
       diag('interceptor: on-device route, calling ensureFm')
-      return onDeviceTitleStream(ctx, next)
+      stream = onDeviceTitleStream(ctx, next)
+    } else {
+      stream = next()
     }
-    return next()
+    // Strip <title>/</title> wrapper tokens some models (e.g. Qwen) emit around the
+    // title, at this one chokepoint so every title path is covered; non-title requests
+    // pass through untouched.
+    return analysis.isTitle ? stripTitleMarkupFromStream(stream) : stream
   }, { global: true })
 }
 
@@ -233,6 +247,48 @@ function chunkTextOf(chunk) {
     if (typeof d.content === 'string') return d.content
   }
   return ''
+}
+
+/** Matches <title> / </title> wrapper tokens (tolerant of case, spacing, attributes). */
+const TITLE_TAG_RE = /<\s*\/?\s*title\b[^>]*>/gi
+
+/** Remove <title>/</title> wrapper tokens from a string (token-level, not paired). */
+function stripTitleMarkup(text) {
+  if (typeof text !== 'string' || text.indexOf('<') === -1) return text
+  return text.replace(TITLE_TAG_RE, '')
+}
+
+/**
+ * Wrap a title-request stream so <title>/</title> wrapper tokens some models emit
+ * around the title are removed before downstream consumption. Buffers the (short)
+ * title response, strips the markup once from the assembled text, and re-emits the
+ * original chunks with the cleaned text placed in the first text-delta chunk — so
+ * BlockAssembler accumulation and every other chunk shape are preserved. Non-text
+ * chunks (block boundaries, finish, usage) pass through unchanged.
+ */
+async function* stripTitleMarkupFromStream(stream) {
+  const chunks = []
+  let text = ''
+  for await (const chunk of stream) {
+    chunks.push(chunk)
+    if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+      text += chunk.text
+    }
+  }
+  const cleaned = stripTitleMarkup(text)
+  let placed = false
+  for (const chunk of chunks) {
+    if (chunk && chunk.type === 'text-delta') {
+      yield placed ? { ...chunk, text: '' } : { ...chunk, text: cleaned }
+      placed = true
+    } else {
+      yield chunk
+    }
+  }
+  // Defensive: if text was assembled but no text-delta chunk carried it, emit it.
+  if (!placed && cleaned !== '') {
+    yield { type: 'text-delta', index: 0, text: cleaned }
+  }
 }
 
 /**
@@ -387,6 +443,62 @@ function trimConversation(ctx, conversation, budget, onDevice) {
   return [first, ...kept]
 }
 
+/* ------------------------------------------------- title-model selection */
+
+/** True when a config object looks like the title provider's config. */
+function isTitleConfig(config) {
+  return Boolean(config) && typeof config === 'object'
+    && typeof config.provider === 'string' && typeof config.model === 'string'
+    && config.targetWords !== undefined
+}
+
+/**
+ * Read the selected title model ({ provider, model }) from the title provider's config
+ * entry. Returns undefined when the configEditor or the entry is unavailable, so the
+ * interceptor leaves the request's own route untouched.
+ */
+function readTitleSelection(ctx) {
+  const editor = ctx.get('configEditor')
+  if (!editor || typeof editor.configuration !== 'function') return undefined
+  try {
+    for (const { entry, inherited, override } of editor.configuration()) {
+      const merged = { ...inherited, ...override }
+      const id = entry && entry.options ? entry.options.id : undefined
+      if ((id === TITLE_CONFIG_ID || isTitleConfig(merged))
+        && typeof merged.provider === 'string' && typeof merged.model === 'string') {
+        return { provider: merged.provider, model: merged.model }
+      }
+    }
+  } catch (err) {
+    diag(`readTitleSelection: ${err?.message ?? err}`)
+  }
+  return undefined
+}
+
+/**
+ * Persist the selected title model onto the title provider's config entry. configEditor
+ * writes an id-targeted override that replaces the whole config row, so the full config
+ * (inherited + current) is restated with the new provider/model. Returns true on success.
+ */
+async function writeTitleSelection(ctx, provider, model) {
+  const editor = ctx.get('configEditor')
+  if (!editor || typeof editor.edit !== 'function') return false
+  try {
+    for (const { entry, inherited, override } of editor.configuration()) {
+      const merged = { ...inherited, ...override }
+      const id = entry && entry.options ? entry.options.id : undefined
+      if (id === TITLE_CONFIG_ID || isTitleConfig(merged)) {
+        await editor.edit(entry, (current, base) => ({ ...base, ...current, provider, model }))
+        diag(`writeTitleSelection: title model set to ${provider}/${model}`)
+        return true
+      }
+    }
+  } catch (err) {
+    diag(`writeTitleSelection: ${err?.message ?? err}`)
+  }
+  return false
+}
+
 /**
  * Analyse a streaming request: whether it is a title request, the reframed payload
  * when the frame must be rewritten (manual-regen anchor drop and/or window trim,
@@ -422,7 +534,16 @@ function analyzeTitleRequest(ctx, options, manual) {
   // prompt are stripped too (see stripAnchorRules), otherwise the model gets
   // contradictory instructions and misbehaves.
   let prefix = parsed.prefix
+  // Clean any <title> wrapper from the anchored title so the model receives clean input
+  // and a polluted title does not feed back into the next request. The anchor is a plain
+  // title string in current DSH; tolerate an object anchor ({ title, source }) as well.
   let currentTitle = parsed.currentTitle
+  if (typeof currentTitle === 'string') {
+    currentTitle = stripTitleMarkup(currentTitle)
+  } else if (currentTitle !== null && typeof currentTitle === 'object' && typeof currentTitle.title === 'string') {
+    const cleanedTitle = stripTitleMarkup(currentTitle.title)
+    if (cleanedTitle !== currentTitle.title) currentTitle = { ...currentTitle, title: cleanedTitle }
+  }
   let frameChanged = false
   let systemChanged = false
   if (manual && currentTitle !== undefined) {
@@ -440,7 +561,18 @@ function analyzeTitleRequest(ctx, options, manual) {
   }
 
   let conversation = parsed.conversation
-  const route = resolveRoute(ctx, options.provider, options.model)
+  // Title-model selection: reroute the request to the user's chosen model when it differs
+  // from the request's own route, so the settings page's choice applies to automatic and
+  // manual titling alike. The rebuilt request carries the selection (rebuildTitleRequest).
+  const selection = readTitleSelection(ctx)
+  const routeChanged = selection !== undefined
+    && (selection.provider !== options.provider || selection.model !== options.model)
+  if (routeChanged) {
+    diag(`analyze: route rewrite ${options.provider}/${options.model} -> ${selection.provider}/${selection.model}`)
+  }
+  const effectiveProvider = routeChanged ? selection.provider : options.provider
+  const effectiveModel = routeChanged ? selection.model : options.model
+  const route = resolveRoute(ctx, effectiveProvider, effectiveModel)
   const isOnDevice = route.baseURL !== undefined && isOnDeviceBaseURL(route.baseURL)
   const window = route.contextWindow
   // On-device (fm) route: cap the framed conversation at the measured safe ceiling
@@ -477,9 +609,9 @@ function analyzeTitleRequest(ctx, options, manual) {
   if (needsDirective && !frameChanged && !systemChanged) {
     diag('analyze: on-device title request lacks Chinese directive -> rebuild for directive only')
   }
-  if (!frameChanged && !systemChanged && !needsDirective) return { isTitle: true, reframed: undefined, route }
+  if (!frameChanged && !systemChanged && !needsDirective && !routeChanged) return { isTitle: true, reframed: undefined, route }
   const frame = buildFrame(prefix, currentTitle, conversation)
-  return { isTitle: true, reframed: { index, frame, conversation, systemChanged }, route }
+  return { isTitle: true, reframed: { index, frame, conversation, systemChanged, selection: routeChanged ? selection : undefined }, route }
 }
 
 /**
@@ -494,6 +626,12 @@ function rebuildTitleRequest(options, reframed) {
     i === reframed.index ? rebuildMessage(message, reframed.frame) : message,
   )
   const rebuilt = { ...options, messages }
+  // Apply the title-model selection: reroute the rebuilt request to the chosen provider/model
+  // so the settings page's pick governs this title (automatic or manual alike).
+  if (reframed.selection) {
+    rebuilt.provider = reframed.selection.provider
+    rebuilt.model = reframed.selection.model
+  }
   // Drop the anchor rule from the system prompt too: verified against the on-device
   // model, the "return it exactly unchanged … priority over the target length" lines
   // are what collapse the title to the old word. Removing only the frame anchor leaves
@@ -709,4 +847,137 @@ async function ensureFm(ctx, port = ONDEVICE_DEFAULT_PORT, signal) {
     return false
   }
   return waitForFm(port, signal)
+}
+
+/* ------------------------------------------------------- settings bridge */
+
+/** True for a loopback hostname (the GUI's own origin). */
+function isLoopbackHostname(hostname) {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1'
+}
+
+/** True for a loopback IP address (IPv4-mapped IPv6 tolerated). */
+function isLoopbackAddress(address) {
+  if (typeof address !== 'string') return false
+  const ip = address.replace(/^::ffff:/, '')
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')
+}
+
+/**
+ * Gate the bridge: reject cross-site requests (confused deputy), require a same-origin
+ * Host/Origin pair, and allow loopback callers or a server bound to the same local
+ * address. Mirrors the admission dsh-free-search applies to its settings bridge.
+ */
+function isBridgeRequestAllowed(request) {
+  const host = request.headers.host
+  if (typeof host !== 'string') return false
+  let hostUrl
+  try { hostUrl = new URL(`http://${host}`) } catch { return false }
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = request.headers.origin
+  if (origin !== undefined) {
+    try { if (new URL(origin).host !== hostUrl.host) return false } catch { return false }
+  }
+  if (isLoopbackHostname(hostUrl.hostname)) {
+    const remote = request.socket ? request.socket.remoteAddress : undefined
+    return remote === undefined || isLoopbackAddress(remote)
+  }
+  const local = request.socket ? request.socket.localAddress : undefined
+  if (typeof local === 'string' && local !== '0.0.0.0' && local !== '::') {
+    try {
+      return new URL(`http://${local.includes(':') ? `[${local}]` : local}`).hostname === hostUrl.hostname
+    } catch { return false }
+  }
+  return false
+}
+
+function writeJson(res, status, body) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(body))
+}
+
+/** Read a POST body as JSON, tolerating an empty or malformed body. */
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let body = ''
+    req.on('data', (chunk) => { body += chunk })
+    req.on('end', () => {
+      try { resolve(body ? JSON.parse(body) : {}) } catch { resolve({}) }
+    })
+  })
+}
+
+/**
+ * The settings bridge routes. `describe` returns the current title-model selection plus the
+ * routable model list; `select` persists a chosen provider/model onto the title provider's
+ * config. Both are POST and loopback-gated, matching the dsh-free-search bridge.
+ */
+function makeBridgeRoutes(ctx) {
+  const guard = (req, res) => {
+    if (!isBridgeRequestAllowed(req)) {
+      writeJson(res, 403, { error: 'requests must come from the local host' })
+      return false
+    }
+    if (req.method !== 'POST') {
+      writeJson(res, 405, { error: `method not allowed: ${req.method ?? ''}` })
+      return false
+    }
+    return true
+  }
+  const describe = async (req, res) => {
+    if (!guard(req, res)) return
+    const selection = readTitleSelection(ctx)
+    const models = []
+    try {
+      for (const provider of ctx.llm.listProviders()) {
+        try {
+          for (const model of await ctx.llm.listModels(provider.id)) {
+            models.push({
+              provider: provider.id,
+              providerName: typeof provider.name === 'string' ? provider.name : provider.id,
+              model: model.id,
+              modelName: typeof model.name === 'string' ? model.name : model.id,
+            })
+          }
+        } catch { /* a provider without a listable model set is skipped */ }
+      }
+    } catch (err) {
+      diag(`bridge describe: listProviders failed: ${err?.message ?? err}`)
+    }
+    writeJson(res, 200, { selection, models })
+  }
+  const select = async (req, res) => {
+    if (!guard(req, res)) return
+    const body = await readJsonBody(req)
+    const provider = typeof body.provider === 'string' ? body.provider : undefined
+    const model = typeof body.model === 'string' ? body.model : undefined
+    if (provider === undefined || model === undefined) {
+      writeJson(res, 400, { error: 'provider and model are required' })
+      return
+    }
+    const ok = await writeTitleSelection(ctx, provider, model)
+    writeJson(res, ok ? 200 : 500, ok ? { ok: true } : { error: 'title config entry unavailable' })
+  }
+  return [
+    { kind: 'exact', path: `${BRIDGE_PREFIX}/describe`, handler: describe },
+    { kind: 'exact', path: `${BRIDGE_PREFIX}/select`, handler: select },
+  ]
+}
+
+/**
+ * Register the settings bridge on the web server. Routes register lazily (only once the
+ * webServer service is available) and each in its own effect, so a failure disposes the
+ * routes registered before it instead of leaking them. A context without `inject` (a bare
+ * test harness) skips the bridge rather than throwing.
+ */
+function registerBridge(ctx) {
+  if (typeof ctx.inject !== 'function') {
+    diag('registerBridge: context has no inject, bridge not registered')
+    return
+  }
+  ctx.inject(['webServer'], (sctx) => {
+    for (const route of makeBridgeRoutes(ctx)) {
+      sctx.effect(() => sctx.get('webServer').register(route), `dsh-session-title-regen: ${route.path}`)
+    }
+  })
 }

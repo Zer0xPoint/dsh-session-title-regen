@@ -1,15 +1,18 @@
 # Design: title model selection page + Apple on-device route
 
-Status: v0.4 (2026-12-12). **v0.2 ships the `llm/stream` budget-aware interceptor and
-`/session-title-ondevice`; the model-selection page (WP2) is DEFERRED.** Implementation
-found the global `plugins.bundle.config` panel has no session context, while the command
-channel (`ctx.remote.commands.execute`) requires a valid `sessionId` — the host resolves
-`agent.session` to record command lifecycle, so a global panel cannot use it. The
-session-independent channels are `ctx.remote.settings` (namespace-based; whether the title
-config is an exposed/writable namespace is unconfirmed) or `@Remote` services (typert
-generator, heavy — breaks the single-file constraint). The user chose to defer the page and
-document manual route configuration. Earlier decisions stand: overflow solved by
-**budget-aware reframing** via `llm/stream`; fm serve managed by **detection + guidance**.
+Status: v0.0.5 (2026-12-14). **v0.2 shipped the `llm/stream` budget-aware interceptor and
+`/session-title-ondevice`; v0.3 added on-demand `fm serve` hosting; v0.0.5 ships the
+model-selection page (WP2) plus two field-test fixes (see "Field-test fixes" below).** The
+earlier session-context blocker — the global
+`plugins.bundle.config` panel has no `sessionId`, while `ctx.remote.commands.execute`
+requires one — is resolved by a **bridge channel**: the plugin registers `webServer` HTTP
+routes (`/api/dsh-session-title-regen/*`) that the client reaches via `fetch`, and the host
+persists the selection with `configEditor.edit()` on the title config entry. Neither needs a
+session. The page populates its picker from the live model catalog
+(`ctx.remote.models.catalog()`), and the interceptor reroutes title requests to the chosen
+model so the choice applies to automatic and manual titling alike. Earlier decisions stand:
+overflow solved by **budget-aware reframing** via `llm/stream`; fm serve managed by
+**detection + on-demand hosting**.
 
 ## Verified mechanisms (evidence-backed)
 
@@ -71,10 +74,11 @@ document manual route configuration. Earlier decisions stand: overflow solved by
 
 ## Settled decisions
 
-- **Carrier (primary)** — DEFERRED to a future version (v0.4): the `plugins.bundle.config`
-  panel is the intended carrier but is blocked by the session-context/channel conflict above.
-  v0.2 ships the interceptor + on-device detection without it; route selection is manual
-  config for now. `settings.section` dedicated nav page also deferred (unproven for content).
+- **Carrier (primary)** — SHIPPED in v0.0.5: the `plugins.bundle.config` panel renders a
+  model selector; the client reaches the host through a `webServer` bridge (HTTP routes +
+  `fetch`), and the host persists the selection with `configEditor.edit()` on the title
+  config entry — no session context required. `settings.section` dedicated nav page remains
+  unused.
 - **On-device setup guidance**: `plugins.bundle.activation` slot (or panel section) shows
   install / `fm serve` steps when `fm` is absent.
 - **Client→host channel**: host commands; args as JSON in `invocation.rawInput`; results as
@@ -114,13 +118,13 @@ and the window comes from provider config. Original plan below, kept for referen
   - `/session-title-ondevice` → `subprocess.resolveExecutable('fm')` + `/health` probe + window.
 - Existing `/session-title-regen` command unchanged.
 
-### WP2 Client page (client.js) — DEFERRED (v0.4)
-Blocked by the session-context/channel conflict (see Status): the global config panel has no
-`sessionId`, so the command channel cannot reach it, and the session-independent alternatives
-(`ctx.remote.settings` namespace, `@Remote`) are unconfirmed or heavy. Deferred to a future
-version; revisit the carrier/channel then — candidates: a session-scoped trigger using the
-proven command channel, or a settings-namespace/@Remote channel after runtime verification.
-Original plan below, kept for reference.
+### WP2 Client page (client.js) — SHIPPED in v0.0.5
+The session-context blocker is dissolved by the bridge channel: the client registers the
+`plugins.bundle.config` panel and reaches the host through `webServer` HTTP routes (`fetch`),
+not the session-scoped command channel. The host writes the selection with
+`configEditor.edit()` on the title config entry and the interceptor reroutes title requests
+to it. Shipped scope: a model picker populated from `ctx.remote.models.catalog()`, save via
+the bridge, and locale zh/en. Original plan below, kept for reference.
 
 - `plugins.bundle.config` registration (`key: 'dsh-session-title-regen'`, `inject: () => actions`,
   Component): current route, route picker, on-device row + guidance, budget toggle, window
@@ -160,6 +164,96 @@ manual route config; page deferred). version 0.0.2. npm/marketplace separate.
 5. Page enumeration + save round-trip (pin written to the active title entry).
 6. fm absent → guidance path.
 - Log assertions: `session/title-llm-request` shows trimmed input; on-device hits `127.0.0.1` fm.
+
+## Field-test fixes (2026-12-14/15, v0.0.5)
+
+Field-test fixes below: Bugs 1–2 surfaced during on-device verification of the settings card;
+Bug 3 (title markup) surfaced during title-model testing. All three are fixed in the same
+v0.0.5 cut. An on-device `system`-model 503 proved environmental (note after Bug 3).
+
+### Bug 1 — raw keys on the card (locale zombie dictionary)
+
+Symptom: the card and menu rendered raw keys such as `titleModel` instead of localized text.
+
+Root cause: a pre-fix activation cycle (commit 6498080) registered the dictionaries with
+`ctx.locale.register(NS, 'zh'|'en', {regenerateTitle})` and **no disposer**, so a zombie
+occupant survived fiber teardown under the base namespace `sessionTitleRegen` (the locale
+service stores entries by reference, exposes no remove API, and its disposer only deletes on
+identity — dsh-client-locale `src/client/index.ts`). The current code tolerated a duplicate
+(ns, locale) by keeping the stale occupant in place, but that occupant only carried
+`regenerateTitle`; once the dictionaries gained the `titleModel*` keys the assumption "identical
+content kept in place" broke and the new keys fell through to raw-key fallback.
+
+Fix: the namespace is now **derived from the dictionary content** — `NS =
+sessionTitleRegen@<FNV-1a hash of JSON.stringify(dictionaries)>`. Identical content always maps
+to the same namespace (so the duplicate tolerance is sound and remains only as a safety net for
+a same-content re-registration that outran its disposer), and any content change yields a fresh
+namespace, so a re-activation with changed text self-heals without a page reload. The legacy
+zombie under base `sessionTitleRegen` no longer collides with the content-derived namespace, so
+the plugin activates with fresh content directly. Slot spec `locale: NS` and `ctx.locale.bind(NS)`
+accept any namespace string at runtime (untyped namespace, verified live).
+
+### Bug 2 — "not found" JSON parse error on the card (bridge route timing)
+
+Symptom: the card's initial `describe` fetch failed with
+`Unexpected token 'o', "not found" is not valid JSON`.
+
+Root cause: the URL construction was **not** the problem. The GUI's own transport resolves
+channels against `document.baseURI` by stripping the leading slash (`new URL(path.slice(1),
+document.baseURI)` — dsh-client-connection `src/client/socket.ts` L61-63), the same relative
+convention the card uses; and `document.baseURI` is the deployment root here (a subpath base
+would fall through to the SPA resource route and answer POST with an empty 405, not "not
+found"). The plain-text `not found` body comes from the shared `/api` channel handler
+(dsh-client-connection `createSharedFetchHandler`): the request passed auth and reached the
+`/api` prefix, but the **exact route was not registered at that moment** — a transient race in
+the host reload window (between disposing the old plugin and registering the new one, or a page
+loaded before the bridge code existed). The card had no retry, so it stayed stuck on the error.
+Evidence the failure was transient: the diagnostic log shows an isolated
+`writeTitleSelection: title model set to omlx/qwen` at 10:41:19 with no test-cluster
+`registerBridge` lines around it — a real-host GUI save that succeeded once the route was
+registered.
+
+Fix: the `describe` fetch now checks `res.ok` before `json()` (clear HTTP-status errors instead
+of JSON-parse errors) and retries with backoff (up to 3 attempts, 600/1200/1800 ms) for 404,
+5xx, and network errors only — definitive 400/401/403/405 responses fail immediately. A retry
+button in the error state re-runs the load sequence for persistent failures. `BRIDGE` stays a
+relative path (matches the host transport convention; a leading slash would drop a deployment
+prefix). The `select` fetch also checks `res.ok` but does not retry (the route is necessarily
+registered by the time a save is possible).
+
+### Bug 3 — title stored wrapped in `<title>` tags (model output markup)
+
+Symptom: with the strata route (local Qwen, `local-strata/qwen4-35b-a3b-ud-iq4_xs`), generated
+titles were stored wrapped in markup — e.g. `<title>DSH会话标题重命名插件开发与调试</title>`.
+
+Root cause: the model wraps its title in `<title>…</title>` (a common Qwen output habit). DSH's
+title extraction (`titleFromResponse`) takes the assembled text blocks as-is, and the normalizer
+(`cleanTitleText` in `dsh-session-title/src/normalize.ts`) strips only control / OSC / ESC /
+directional characters and collapses whitespace — it removes no HTML tags — so the tagged text is
+stored verbatim. The pollution then feeds back: the diagnostic log shows the next request's
+`currentTitle` already carrying `<title>…</title>`, sent to the model again.
+
+Fix: the interceptor strips `<title>`/`</title>` wrapper tokens from title-request output at one
+chokepoint covering every title path (rebuilt, on-device pass-through, plain pass-through), and
+cleans `currentTitle` when framing so the model receives clean input. Stripping is token-level (the
+tags are removed wherever they appear, not paired as open/close), so it is robust across
+stream-chunk boundaries; titles are short, so downstream `BlockAssembler` accumulation is
+unaffected. Titles polluted by earlier runs self-heal on the next regeneration.
+
+### Environmental finding — on-device `system` model 503 (no code change)
+
+Symptom: selecting the on-device `system` title model errored with
+`503 {"type":"service_unavailable",…,"message":"Model 'system' is unavailable: The model is not
+available. Try again later."}`.
+
+Root cause: environmental, not a plugin bug. The on-device Apple Foundation Model was
+`modelNotReady` at the macOS level — fm `/health` and `fm models` reported `system` unavailable,
+`fm respond` from the shell failed identically (so not a DSH-spawned-fm context issue), and the
+Mac had not rebooted. Routing was correct throughout (`appleOnDevice/system` → port 1976).
+Resolved by the user: the **Siri language** setting gates Apple-Intelligence on-device model
+availability — once a supported Siri language is set, `system` becomes ready (`fm models` →
+`✓ system (AFM 3 Core)`). `pcc` separately requires a real Terminal.app context, which a
+DSH-spawned `fm serve` does not have.
 
 ## Assumptions & open risks
 - Title-request detection heuristic is version-fragile; a miss degrades safely to pass-through.

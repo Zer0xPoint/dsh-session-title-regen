@@ -42,7 +42,7 @@ function reset() {
  * Build a mocked ctx whose `llm/stream` listener is captured, backed by the given
  * provider routes. Returns the listener plus the spawn log.
  */
-function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle, llmStream } = {}) {
+function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle, llmStream, titleConfig } = {}) {
   const spawnCalls = []
   const captured = []
   const commands = []
@@ -56,12 +56,18 @@ function harness(routes, { fmExecutable = '/usr/bin/fm', sessionTitle, llmStream
     get(name) {
       if (name === 'configEditor') {
         return {
-          configuration: () => [
-            {
-              inherited: { providers: routes },
-              override: {},
-            },
-          ],
+          configuration: () => {
+            const entries = [
+              {
+                inherited: { providers: routes },
+                override: {},
+              },
+            ]
+            // A title-provider config entry (provider/model/targetWords) stands in for the
+            // selected title model; readTitleSelection matches it by config shape.
+            if (titleConfig) entries.push({ inherited: titleConfig, override: {} })
+            return entries
+          },
         }
       }
       if (name === 'subprocess') {
@@ -409,6 +415,120 @@ console.log('Test 9 — short on-device Update frame within budget: rebuilt for 
   const next3 = async function* () { down2 = true; yield { id: 'q' } }
   await collect(listener2(options2, next3))
   check('language line absent: no rebuild, pass through', calls2.length === 0 && down2, `llmStreamCalls=${calls2.length}, downstream=${down2}`)
+}
+
+console.log('Test 10 — title-model selection reroutes the title request to the chosen model')
+{
+  reset()
+  const { listener, llmStreamCalls } = harness(OMLX_ROUTE, {
+    titleConfig: { provider: 'omlx', model: 'qwen', targetWords: 15 },
+    llmStream: async function* () { yield { id: 'r' } },
+  })
+  // The request arrives on the default route (appleOnDevice/system); the selection says
+  // omlx/qwen, so the interceptor reroutes the rebuilt title request to the selection.
+  const options = titleOptions('appleOnDevice', 'system', [{ role: 'user', content: 'hello' }])
+  let downstreamCalled = false
+  const next = async function* () { downstreamCalled = true; yield { id: 'd' } }
+  await collect(listener(options, next))
+  check('selection reroute dispatches a rebuilt request', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  check('downstream not called (short-circuit)', !downstreamCalled)
+  const rebuilt = llmStreamCalls[0] || {}
+  check('rebuilt request uses the selection route',
+    rebuilt.provider === 'omlx' && rebuilt.model === 'qwen',
+    JSON.stringify({ provider: rebuilt.provider, model: rebuilt.model }))
+  check('original options untouched (frozen)',
+    options.provider === 'appleOnDevice' && options.model === 'system',
+    JSON.stringify({ provider: options.provider, model: options.model }))
+}
+
+console.log('Test 11 — selection equal to the request route: no reroute, request passes through')
+{
+  reset()
+  const { listener, llmStreamCalls, spawnCalls } = harness(OMLX_ROUTE, {
+    titleConfig: { provider: 'omlx', model: 'qwen', targetWords: 15 },
+  })
+  // The request already targets the selected route, so routeChanged is false and the
+  // request passes through untouched (no rebuild, no extra dispatch).
+  const options = titleOptions('omlx', 'qwen', [{ role: 'user', content: 'hello' }])
+  let downstreamCalled = false
+  const next = async function* () { downstreamCalled = true; yield { id: 'p' } }
+  const chunks = await collect(listener(options, next))
+  check('no rebuild when selection matches route', llmStreamCalls.length === 0, `got ${llmStreamCalls.length}`)
+  check('downstream called (pass-through)', downstreamCalled && chunks.length === 1 && chunks[0].id === 'p', JSON.stringify(chunks))
+  check('no fm spawn for a non-on-device selection', spawnCalls.length === 0, `got ${spawnCalls.length}`)
+}
+
+console.log('Test 12 — title output: <title> wrapper tokens stripped from the streamed title')
+{
+  reset()
+  fmUp = true
+  const { listener } = harness(FM_ROUTE)
+  // On-device title request with nothing to rewrite: it passes through onDeviceTitleStream,
+  // but the interceptor's chokepoint strips <title> markup from the title output.
+  const options = titleOptions('appleOnDevice', 'system', [{ role: 'user', content: 'hi' }])
+  const next = async function* () {
+    yield { type: 'text-delta', index: 0, text: '<title>' }
+    yield { type: 'text-delta', index: 0, text: 'DSH标题' }
+    yield { type: 'text-delta', index: 0, text: '</title>' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const chunks = await collect(listener(options, next))
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('whole <title> tokens stripped from title output', text === 'DSH标题', JSON.stringify(text))
+  check('finish chunk preserved', chunks.some((c) => c.type === 'finish'), JSON.stringify(chunks.map((c) => c.type)))
+}
+
+console.log('Test 13 — title output: <title> tokens split across chunk boundaries still stripped')
+{
+  reset()
+  fmUp = true
+  const { listener } = harness(FM_ROUTE)
+  const options = titleOptions('appleOnDevice', 'system', [{ role: 'user', content: 'hi' }])
+  const next = async function* () {
+    yield { type: 'text-delta', index: 0, text: '<tit' }
+    yield { type: 'text-delta', index: 0, text: 'le>DSH' }
+    yield { type: 'text-delta', index: 0, text: '</tit' }
+    yield { type: 'text-delta', index: 0, text: 'le>' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const chunks = await collect(listener(options, next))
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('split <title> tokens stripped', text === 'DSH', JSON.stringify(text))
+}
+
+console.log('Test 14 — title output: plain title passes through unchanged (no markup)')
+{
+  reset()
+  fmUp = true
+  const { listener } = harness(FM_ROUTE)
+  const options = titleOptions('appleOnDevice', 'system', [{ role: 'user', content: 'hi' }])
+  const next = async function* () {
+    yield { type: 'text-delta', index: 0, text: '普通标题' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const chunks = await collect(listener(options, next))
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('plain title unchanged', text === '普通标题', JSON.stringify(text))
+}
+
+console.log('Test 15 — polluted currentTitle anchor cleaned in the rebuilt frame')
+{
+  reset()
+  fmUp = true
+  const { listener, llmStreamCalls } = harness(FM_ROUTE, {
+    llmStream: async function* () { yield { type: 'text-delta', index: 0, text: 'x' } },
+  })
+  // An over-budget Update frame forces a rebuild; the polluted string anchor must be
+  // cleaned so the model receives clean input and the pollution does not feed back.
+  const big = Array.from({ length: 60 }, (_, i) => ({ role: 'user', content: `message number ${i} ${'x'.repeat(200)}` }))
+  const options = updateOptions(big, '<title>污染标题</title>', 's-clean', undefined)
+  await collect(listener(options, async function* () { yield { id: 'd' } }))
+  check('over-budget Update frame rebuilt', llmStreamCalls.length === 1, `got ${llmStreamCalls.length}`)
+  const rebuilt = llmStreamCalls[0] || {}
+  const frameText = rebuilt.messages?.[0]?.content ?? ''
+  check('rebuilt frame keeps Update prefix', frameText.startsWith('Update the session title'), frameText.slice(0, 40))
+  const body = JSON.parse(frameText.slice(frameText.indexOf('{')))
+  check('currentTitle anchor cleaned of <title> markup', body.currentTitle === '污染标题', JSON.stringify(body.currentTitle))
 }
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`)

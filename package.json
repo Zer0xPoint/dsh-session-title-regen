@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-title-regen",
-  "version": "0.0.4",
-  "description": "DSH plugin: regenerate session titles from the sidebar context menu, with budget-aware reframing so titles fit small context windows (e.g. the Apple on-device model), on-device detection, and an on-demand `fm serve` lifecycle so on-device titling works without manual setup.",
+  "version": "0.0.5",
+  "description": "DSH plugin: regenerate session titles from the sidebar context menu, choose the title model from a settings page (Apple on-device / ANE or any configured route, applied to automatic and manual titling alike), with budget-aware reframing so titles fit small context windows, on-device detection, and an on-demand `fm serve` lifecycle so on-device titling works without manual setup.",
   "type": "module",
   "license": "MIT",
   "repository": {

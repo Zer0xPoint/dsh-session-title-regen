@@ -1,6 +1,6 @@
 # dsh-session-title-regen
 
-Regenerate session titles on demand — a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin.
+Regenerate session titles on demand, run them on the Apple on-device model (Apple Neural Engine), and pick the title model from a settings page — a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin.
 
 中文说明见下文 [中文说明](#中文说明)。
 
@@ -22,10 +22,11 @@ DSH auto-generates session titles from the conversation. But manually renamed (o
 - Budget-aware titling: title requests are automatically trimmed to fit small context windows (e.g. the Apple on-device model), so long sessions no longer fail with "context size exceeded" — see [Budget-aware titling](#budget-aware-titling)
 - `/session-title-ondevice` in the command palette: detect the Apple on-device model service (`fm serve`) and report its health, port, and context window
 - Zero-manual-setup on-device titling: when the title route targets the Apple on-device model, the plugin probes and starts `fm serve` on demand and keeps it available — no `launchd`, no system changes (see [Using the Apple on-device model](#using-the-apple-on-device-model-for-titles))
+- Title model selection page: choose which model generates titles — the Apple on-device model (ANE) or any configured route — from the plugin's settings page; the choice applies to both automatic and manual titling (see [Title model selection](#title-model-selection))
 
 ## Requirements
 
-- Tested on DeepSeek Harness 0.2.2-rc.5 (desktop app)
+- Tested on DeepSeek Harness 0.3.0-rc.1 (desktop app)
 - Works out of the box: DSH's base bundle ships the session-title service and a first-prompt provider. For whole-conversation titles, install an LLM title-provider bundle (e.g. `@deepseek-ai/dsh-experimental-session-titles-bundle`)
 
 ## How titling works (no model config here)
@@ -106,7 +107,18 @@ The on-device model runs locally through Apple's `fm` tool and exposes an OpenAI
 
 The service itself is managed by this plugin — you never start `fm serve` by hand. When a title request targets the on-device route (a local `baseURL` on port `1976`), the plugin probes `fm serve` and, if it is not running, starts it on demand (`fm serve --port 1976`) and waits for it to become healthy before the request streams. The server lives only as long as DSH does; if it stops, the next title request restarts it automatically. Only the default on-device port is managed, so an unrelated local route is never handed an `fm` server. Check its status anytime with `/session-title-ondevice` (optionally `/session-title-ondevice <port>`).
 
-> The `contextWindow` you declare is what the interceptor uses to trim long conversations to fit. On Apple M3-or-newer with 12 GB+ on macOS 27 the on-device window is 8192; on M1/M2 or macOS 26 it is 4096. A model-selection page for switching routes interactively is planned for a future version.
+> The `contextWindow` you declare is what the interceptor uses to trim long conversations to fit. On Apple M3-or-newer with 12 GB+ on macOS 27 the on-device window is 8192; on M1/M2 or macOS 26 it is 4096. To switch the title route interactively, use the [title model selection page](#title-model-selection).
+
+## Title model selection
+
+The plugin's settings page lets you choose which model generates session titles. Open it from **Plugins → dsh-session-title-regen → Configure** (the bundle's config panel).
+
+- Pick a model from the list of your configured routes — including the Apple on-device model (`appleOnDevice` / `system`) when registered — or keep the current choice.
+- The selection is written to the active title provider's config (`provider` / `model`), so it persists across restarts.
+- It applies to **both** automatic titling (the bundle's title updates) and manual regeneration: the interceptor reroutes title requests to your chosen model, so the page's choice takes effect immediately, without a restart.
+- When the chosen route is the Apple on-device model, `fm serve` is started on demand as described above.
+
+> The page reads the live model catalog, so it lists exactly the routes your DSH can reach. If the chosen route is unreachable, titling degrades safely and the prior title is kept.
 
 ## Notes
 
@@ -127,13 +139,14 @@ The service itself is managed by this plugin — you never start `fm serve` by h
 
 ## 中文说明
 
-在侧栏会话右键菜单中添加**重新生成会话标题**：对目标会话重跑标题提供者，解除手动钉住的标题（`source: user`），之后标题恢复随对话自动更新。也可在命令面板输入 `/session-title-regen`。
+在侧栏会话右键菜单中添加**重新生成会话标题**：对目标会话重跑标题提供者，解除手动钉住的标题（`source: user`），之后标题恢复随对话自动更新。也可在命令面板输入 `/session-title-regen`。并可在插件设置页选择标题模型（含 Apple 本地模型 / ANE），选择对自动与手动标题统一生效。
 
 - **安装**：插件管理器中用 git spec `github:Zer0xPoint/dsh-session-title-regen` 安装，或让 DSH 代理代为安装；安装后重启 DSH 应用。
 - **依赖**：开箱即用——DSH 基础包自带标题服务与首条提示词提供者（标题来自首条消息 + 你的默认模型）；想按全对话生成，建议安装 LLM 标题提供者 bundle（如 `@deepseek-ai/dsh-experimental-session-titles-bundle`）。
 - **模型与上下文**：本插件不自带任何模型或上下文配置，只用你自己的模型路由。没有可用模型时 LLM 生成失败、命令报错，但若会话此前无标题会先写入确定性回退标题（首条消息前 5 词 / 40 字节），已钉住的标题保持不变；`maxInputBytes` 属于标题提供者配置而非本插件，调大方法见上文 Configuration。
 - **长会话配置**：LLM 提供者默认限制 prompt 输入 4096 字节（`maxInputBytes`），长会话重生成会失败。可在 profile 的 `cordis.patch.yml` 中用 `- id: optional-session-title-all-prompts` 覆盖调大（注意：id 覆盖为整行替换，须重述全部字段），示例见上文 Configuration。
 - **预算感知标题（v0.2）**：标题请求会被自动裁剪以适配小上下文窗口（如 Apple 本地模型 4096 token），长会话不再因「context size exceeded」硬报错而失败。窗口取自 provider 配置的 `models[].contextWindow`；大窗口或窗口未知的路由原样放行。拦截器常开、安全降级（任何意外形状或缺失配置都原样放行）。详见上文 Budget-aware titling。
-- **Apple 本地模型（v0.3 插件自管）**：`/session-title-ondevice` 检测本地模型服务（`fm serve`）并报告健康状态、端口与窗口（可附端口号，默认 1976）。用本地模型作标题路由只需注册 provider 并钉住路由（步骤见上文 Using the Apple on-device model for titles）；`fm serve` 由插件按需托管——标题请求命中本地 1976 路由时自动探测、按需拉起并等待就绪，无需手动启动、无 launchd、零系统改动；服务随 DSH 存活，停止后下次标题请求自动重启。交互式模型选择页留待后续版本。
+- **Apple 本地模型（v0.3 插件自管）**：`/session-title-ondevice` 检测本地模型服务（`fm serve`）并报告健康状态、端口与窗口（可附端口号，默认 1976）。用本地模型作标题路由只需注册 provider 并钉住路由（步骤见上文 Using the Apple on-device model for titles）；`fm serve` 由插件按需托管——标题请求命中本地 1976 路由时自动探测、按需拉起并等待就绪，无需手动启动、无 launchd、零系统改动；服务随 DSH 存活，停止后下次标题请求自动重启。
+- **标题模型选择页（v0.0.5）**：在插件设置页（Plugins → dsh-session-title-regen → 配置）选择标题模型——可选 Apple 本地模型（ANE）或任何已配置路由；选择写入标题提供者配置（`provider`/`model`）持久化，且对自动标题与手动重生成统一生效（拦截器实时改路由，无需重启）。详见上文 Title model selection。
 - **行为**：空白会话保持不变；不支持 subagent 拥有的会话；手动重命名会重新钉住标题，直到下次重生成。
 - 详细文档：[docs/DETAIL.zh.md](docs/DETAIL.zh.md)
