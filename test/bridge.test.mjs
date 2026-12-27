@@ -5,7 +5,7 @@
  * (webServer / configEditor / llm), so the route gating, the model listing, and the
  * selection persistence all run for real without a live DSH or a live HTTP server.
  *
- * Run: ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" test/bridge.test.mjs
+ * Run: DSH_TITLE_REGEN_NO_DIAG=1 ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" test/bridge.test.mjs
  */
 import { apply } from '../index.js'
 
@@ -68,7 +68,10 @@ function makeResponse() {
  * Build a mocked ctx whose webServer captures registered routes. Returns the routes plus
  * the configEditor.edit calls (for verifying select persistence).
  */
-function harness({ titleConfig = { provider: 'appleOnDevice', model: 'system', targetWords: 15 }, providers = [], modelsByProvider = {}, editCalls = [] } = {}) {
+function harness({ titleConfig = { provider: 'appleOnDevice', model: 'system', targetWords: 15 }, rows, providers = [], modelsByProvider = {}, editCalls = [] } = {}) {
+  // `rows` lets a test drive multiple configuration() rows (with real loader entries);
+  // without it, a single entry-less row backed by `titleConfig` is used.
+  const configRows = rows ?? [{ entry: undefined, inherited: titleConfig, override: {} }]
   const routes = []
   const ctx = {
     on() { return () => {} },
@@ -87,11 +90,13 @@ function harness({ titleConfig = { provider: 'appleOnDevice', model: 'system', t
     get(name) {
       if (name === 'configEditor') {
         return {
-          configuration: () => [{ inherited: titleConfig, override: {} }],
+          configuration: () => configRows.map((r) => ({ entry: r.entry, inherited: r.inherited, override: r.override ?? {} })),
           edit: async (entry, change) => {
             // Mirror configEditor.replaceConfig: change(current, inherited) derives the new
-            // config; capture it so the test can verify the persisted provider/model.
-            editCalls.push(change({}, titleConfig))
+            // config; capture the target entry and the derived config so tests can verify
+            // which row was written and what was persisted.
+            const row = configRows.find((r) => r.entry === entry) ?? configRows[0]
+            editCalls.push({ entry, config: change({}, row.inherited) })
           },
         }
       }
@@ -154,7 +159,7 @@ console.log('Test 2 — select persists the chosen provider/model onto the title
   check('select responds 200', res.statusCode === 200, String(res.statusCode))
   check('select reports ok', JSON.parse(res.body).ok === true, res.body)
   check('configEditor.edit called once', editCalls.length === 1, `got ${editCalls.length}`)
-  const next = editCalls[0] || {}
+  const next = editCalls[0]?.config || {}
   check('persisted config carries the new provider/model',
     next.provider === 'omlx' && next.model === 'qwen',
     JSON.stringify({ provider: next.provider, model: next.model }))
@@ -191,6 +196,68 @@ console.log('Test 5 — select without provider/model is rejected')
   await select.handler(req, res)
   check('select missing model rejected 400', res.statusCode === 400, String(res.statusCode))
   check('no config write on invalid select', editCalls.length === 0, `got ${editCalls.length}`)
+}
+
+console.log('Test 6 — select writes to the live first-prompt row matched by module name (no provider/model yet)')
+{
+  const entry = { options: { id: 'session-title-llm', name: '@deepseek-ai/dsh-session-title-first-prompt-llm' } }
+  const { routes, editCalls } = harness({
+    rows: [{
+      entry,
+      inherited: { targetWords: 5, targetCjkCharacters: 10, maxInputBytes: 4096, maxOutputTokens: 4096, timeoutMs: 60000 },
+      override: {},
+    }],
+    providers: [{ id: 'omlx', name: 'omlx' }],
+    modelsByProvider: { omlx: [{ id: 'qwen', name: 'Qwen3' }] },
+  })
+  const describe = routeByPath(routes, DESCRIBE)
+  const dres = makeResponse()
+  await describe.handler(makeRequest(), dres)
+  check('describe returns no selection when the row has no provider/model',
+    JSON.parse(dres.body).selection === undefined, JSON.stringify(JSON.parse(dres.body).selection))
+  const select = routeByPath(routes, SELECT)
+  const res = makeResponse()
+  await select.handler(makeRequest({ body: JSON.stringify({ provider: 'omlx', model: 'qwen' }) }), res)
+  check('select responds 200 on the name-matched row', res.statusCode === 200, String(res.statusCode))
+  check('configEditor.edit called once', editCalls.length === 1, `got ${editCalls.length}`)
+  check('edit targets the first-prompt row', editCalls[0]?.entry === entry)
+  const next = editCalls[0]?.config || {}
+  check('persisted config carries the new provider/model',
+    next.provider === 'omlx' && next.model === 'qwen', JSON.stringify({ provider: next.provider, model: next.model }))
+  check('persisted config restates targetWords', next.targetWords === 5, JSON.stringify({ targetWords: next.targetWords }))
+  check('persisted config restates targetCjkCharacters', next.targetCjkCharacters === 10, JSON.stringify({ targetCjkCharacters: next.targetCjkCharacters }))
+}
+
+console.log('Test 7 — select still matches the legacy optional-session-title-all-prompts row id')
+{
+  // Name is not a title-provider module, so only the legacy id can match: isolates the id fallback.
+  const entry = { options: { id: 'optional-session-title-all-prompts', name: 'unrelated-plugin' } }
+  const { routes, editCalls } = harness({
+    rows: [{ entry, inherited: { provider: 'appleOnDevice', model: 'system' }, override: {} }],
+  })
+  const select = routeByPath(routes, SELECT)
+  const res = makeResponse()
+  await select.handler(makeRequest({ body: JSON.stringify({ provider: 'omlx', model: 'qwen' }) }), res)
+  check('select responds 200 on the legacy-id row', res.statusCode === 200, String(res.statusCode))
+  check('edit targets the legacy row', editCalls[0]?.entry === entry)
+}
+
+console.log('Test 8 — an unrelated config row (no title-length target) is never matched')
+{
+  const entry = { options: { id: 'some-plugin', name: 'some-plugin' } }
+  const { routes, editCalls } = harness({
+    rows: [{ entry, inherited: { provider: 'omlx', model: 'qwen' }, override: {} }],
+  })
+  const describe = routeByPath(routes, DESCRIBE)
+  const dres = makeResponse()
+  await describe.handler(makeRequest(), dres)
+  check('describe returns no selection for a non-title row',
+    JSON.parse(dres.body).selection === undefined, JSON.stringify(JSON.parse(dres.body).selection))
+  const select = routeByPath(routes, SELECT)
+  const res = makeResponse()
+ await select.handler(makeRequest({ body: JSON.stringify({ provider: 'omlx', model: 'qwen' }) }), res)
+  check('select responds 500 when no title row exists', res.statusCode === 500, String(res.statusCode))
+  check('no config write for a non-title row', editCalls.length === 0, `got ${editCalls.length}`)
 }
 
 console.log(failures === 0 ? '\nALL TESTS PASSED' : `\n${failures} TEST(S) FAILED`)

@@ -2,16 +2,22 @@
 
 在侧栏每个会话行的右键菜单中添加**重新生成会话标题**。
 
+## 依赖与版本要求
+
+- **DSH 版本**：`engines.dsh` 为 `^0.3.0-rc.5`；本插件面向 DSH 0.3.0+ 的标题拓扑，不会加载到 0.2.x 或 0.4.x。
+- **模型提供者**：标题生成使用你已配置的路由；插件不自带模型。Apple 本地模型路由需要 Apple 的 `fm` 工具（插件按需托管本地 1976 端口的 `fm serve`）。
+- **全对话标题（可选）**：默认使用内置首条提示词提供者（只取首条消息）。想让标题跟随整个对话，需启用 all-prompts 提供者（`@deepseek-ai/dsh-session-title-all-prompts-llm`，通过 `dsh-experimental-session-titles-bundle`）；请使用与 DSH 匹配的 bundle 版本（0.3.0-rc.5 自带兼容版）。
+
 ## 用法
 
 - 在侧栏右键点击会话，选择**重新生成会话标题**；或在命令面板输入 `/session-title-regen`。
-- 标题会按会话消息重新生成；被手动固定的标题会解除固定，之后恢复自动更新，标题随对话继续演化。
+- 标题会按会话消息重新生成；被手动固定的标题会解除固定。标题是否随对话继续自动更新取决于当前提供者：内置首条提示词提供者只取首条消息；all-prompts 提供者随对话更新标题。
 - 想保持标题不变：手动重命名即可——手动重命名会钉住标题，直到下次重新生成。
 
 ## 限制
 
-- 需要已安装会话标题提供者 bundle（如「随对话更新的标题」）；未安装时使用内置回退，按会话消息派生标题。
-- LLM 类标题提供者有输入上限（`maxInputBytes`，bundle 默认 4096 字节）：会话 prompt 总量超限时重生成会失败，错误只写入控制台日志、标题保持不变。可在 profile 的 `cordis.patch.yml` 用 `- id: optional-session-title-all-prompts` 覆盖调大；注意 id 覆盖的 config 是整行替换（不深合并），必须重述全部字段。
+- DSH 基础包自带首条提示词标题提供者（`session-title-llm`），开箱即可生成标题；想按全对话生成可另装实验性 all-prompts bundle。完全没有任何 LLM 提供者时，使用内置回退按首条消息派生标题。
+- LLM 类标题提供者有输入上限（`maxInputBytes`，默认 4096 字节）：框架输入超限时生成会失败，错误只写入控制台日志、标题保持不变。可在 profile 的 `cordis.patch.yml` 用 `- id: session-title-llm` 覆盖调大（用实验性 all-prompts bundle 时则用其 `optional-session-title-all-prompts` 行）；注意 id 覆盖的 config 是整行替换（不深合并），必须重述全部字段。
 - 不支持 subagent 拥有的会话。
 - 没有任何消息的会话保持不变。
 
@@ -23,4 +29,4 @@
 
 ## Apple 本地模型
 
-`/session-title-ondevice` 检测 Apple 的 `fm` 工具并探测本地 `fm serve` 端点（`/health`），报告 `fmFound`、`healthy`、`port`（可附参数，默认 1976）与近似 `window`。要用本地模型作标题路由，需在 profile 注册 provider 并钉住标题路由——见 README「Using the Apple on-device model for titles」。`fm serve` 本身由插件按需托管（v0.3）：标题请求命中本地 1976 路由时自动探测、按需拉起并等待就绪，无需手动启动、无 launchd、零系统改动；服务随 DSH 存活，停止后下次标题请求自动重启，且只托管默认端口、不会误拉到其它本地路由。交互式模型选择页留待后续版本。
+`/session-title-ondevice` 检测 Apple 的 `fm` 工具并探测本地 `fm serve` 端点（`/health`），报告 `fmFound`、`healthy`、`port`（可附参数，默认 1976）与近似 `window`。要用本地模型作标题路由，需在 profile 注册 provider 并钉住标题路由——见 README「Using the Apple on-device model for titles」。`fm serve` 本身由插件按需托管（v0.0.3）：标题请求命中本地 1976 路由时自动探测、按需拉起并等待就绪，无需手动启动、无 launchd、零系统改动；服务随 DSH 存活，停止后下次标题请求自动重启，且只托管默认端口、不会误拉到其它本地路由。交互式标题模型选择页已上线（插件设置面板，见 README「Title model selection」）。

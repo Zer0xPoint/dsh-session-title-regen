@@ -23,7 +23,10 @@ export const inject = ['commands', 'llm']
 /** Diagnostic file: the host pipes console output to the shell process only,
  *  so interceptor decisions are mirrored here to stay inspectable. */
 const DIAG_FILE = '/tmp/dsh-session-title-regen.diag.log'
+/** Unit tests set this to keep route-handler runs from appending to the shared diag log. */
+const DIAG_DISABLED = process.env.DSH_TITLE_REGEN_NO_DIAG === '1'
 function diag(msg) {
+  if (DIAG_DISABLED) return
   try {
     appendFileSync(DIAG_FILE, `${new Date().toISOString()} ${msg}\n`)
   } catch { /* diagnostics must never break the request path */ }
@@ -75,9 +78,18 @@ const FM_OUTPUT_TAIL_BYTES = 32768
 /** Base path of the settings bridge the client reaches over HTTP (see registerBridge). */
 const BRIDGE_PREFIX = '/api/dsh-session-title-regen'
 /**
- * The title provider config row that holds the title model (`provider`/`model`). The
- * settings page reads/writes the selection here; the interceptor reroutes title requests
- * to it. Matched by id first, then by config shape, so a renamed row still resolves.
+ * Module names of the session-title LLM providers, in preference order. The settings page
+ * reads/writes the title model on the live provider's config row; matching by module name
+ * covers the built-in first-prompt provider (DSH 0.3.0+, `session-title-llm` row) and the
+ * experimental all-prompts provider, and survives renames of these two.
+ */
+const TITLE_PROVIDER_MODULES = [
+  '@deepseek-ai/dsh-session-title-first-prompt-llm',
+  '@deepseek-ai/dsh-session-title-all-prompts-llm',
+]
+/**
+ * Legacy title-provider config row id (pre-0.3.0 experimental bundle). Kept only so an
+ * older profile that still mounts `optional-session-title-all-prompts` keeps working.
  */
 const TITLE_CONFIG_ID = 'optional-session-title-all-prompts'
 
@@ -445,16 +457,34 @@ function trimConversation(ctx, conversation, budget, onDevice) {
 
 /* ------------------------------------------------- title-model selection */
 
-/** True when a config object looks like the title provider's config. */
-function isTitleConfig(config) {
-  return Boolean(config) && typeof config === 'object'
-    && typeof config.provider === 'string' && typeof config.model === 'string'
-    && config.targetWords !== undefined
+/**
+ * True when a config object carries the title providers' length target. `targetWords` is
+ * unique to the session-title LLM providers (verified against the 0.3.0-rc.5 config
+ * catalog), so it is a safe shape signal even when `provider`/`model` are absent — an
+ * absent route means the provider inherits the main request's route.
+ */
+function isTitleConfigShape(config) {
+  return Boolean(config) && typeof config === 'object' && config.targetWords !== undefined
+}
+
+/**
+ * True when a `configEditor.configuration()` row is a session-title LLM provider's config
+ * row. Matched by the provider's module name (primary), then by the legacy row id, then by
+ * config shape, so the row resolves across DSH versions and package renames.
+ */
+function isTitleProviderRow(entry, merged) {
+  const options = entry && entry.options ? entry.options : undefined
+  if (options) {
+    if (options.name !== undefined && TITLE_PROVIDER_MODULES.includes(options.name)) return true
+    if (options.id === TITLE_CONFIG_ID) return true
+  }
+  return isTitleConfigShape(merged)
 }
 
 /**
  * Read the selected title model ({ provider, model }) from the title provider's config
- * entry. Returns undefined when the configEditor or the entry is unavailable, so the
+ * entry. Returns undefined when the configEditor or the entry is unavailable, or when the
+ * provider row sets no explicit route (it inherits the main request's route), so the
  * interceptor leaves the request's own route untouched.
  */
 function readTitleSelection(ctx) {
@@ -463,9 +493,8 @@ function readTitleSelection(ctx) {
   try {
     for (const { entry, inherited, override } of editor.configuration()) {
       const merged = { ...inherited, ...override }
-      const id = entry && entry.options ? entry.options.id : undefined
-      if ((id === TITLE_CONFIG_ID || isTitleConfig(merged))
-        && typeof merged.provider === 'string' && typeof merged.model === 'string') {
+      if (!isTitleProviderRow(entry, merged)) continue
+      if (typeof merged.provider === 'string' && typeof merged.model === 'string') {
         return { provider: merged.provider, model: merged.model }
       }
     }
@@ -478,7 +507,9 @@ function readTitleSelection(ctx) {
 /**
  * Persist the selected title model onto the title provider's config entry. configEditor
  * writes an id-targeted override that replaces the whole config row, so the full config
- * (inherited + current) is restated with the new provider/model. Returns true on success.
+ * (inherited + current) is restated with the new provider/model. The target is the live
+ * session-title LLM provider row (e.g. `session-title-llm`), which carries provider/model
+ * independently of the main route. Returns true on success.
  */
 async function writeTitleSelection(ctx, provider, model) {
   const editor = ctx.get('configEditor')
@@ -486,13 +517,13 @@ async function writeTitleSelection(ctx, provider, model) {
   try {
     for (const { entry, inherited, override } of editor.configuration()) {
       const merged = { ...inherited, ...override }
-      const id = entry && entry.options ? entry.options.id : undefined
-      if (id === TITLE_CONFIG_ID || isTitleConfig(merged)) {
+      if (isTitleProviderRow(entry, merged)) {
         await editor.edit(entry, (current, base) => ({ ...base, ...current, provider, model }))
         diag(`writeTitleSelection: title model set to ${provider}/${model}`)
         return true
       }
     }
+    diag('writeTitleSelection: no session-title provider config row found')
   } catch (err) {
     diag(`writeTitleSelection: ${err?.message ?? err}`)
   }
